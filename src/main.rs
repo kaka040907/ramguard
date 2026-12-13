@@ -26,35 +26,41 @@ mod win {
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::Mutex;
     use std::thread::sleep;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE,
+        LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+    };
     use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, SetConsoleOutputCP};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, ProcessMemoryPriority, ProcessPowerThrottling, SetPriorityClass,
-        SetProcessInformation, BELOW_NORMAL_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION,
-        MEMORY_PRIORITY_LOW, MEMORY_PRIORITY_NORMAL, NORMAL_PRIORITY_CLASS,
+        CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcess, OpenEventW, OpenProcess,
+        ProcessMemoryPriority, ProcessPowerThrottling, ResetEvent, SetEvent, SetPriorityClass,
+        SetProcessInformation, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB,
+        DETACHED_PROCESS, EVENT_MODIFY_STATE, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
+        MEMORY_PRIORITY_NORMAL, NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION,
         PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-        PROCESS_SET_QUOTA,
+        PROCESS_SET_QUOTA, STARTUPINFOW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
+        GetWindowThreadProcessId, RegisterClassW, MSG, WM_ENDSESSION, WM_QUERYENDSESSION,
+        WNDCLASSW,
     };
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
 
     /// Giữ một mutex có tên suốt thời gian chạy. Trả về None nếu đã có bản RamGuard khác chạy.
     /// Handle trả về được giữ tới khi thoát (Windows tự giải phóng), hoặc đóng sớm bằng CloseHandle.
@@ -199,21 +205,116 @@ mod win {
         Some(out)
     }
 
+    const STOP_EVENT_NAME: &str = "Local\\RamGuard.Stop\0";
+
     static STOP: AtomicBool = AtomicBool::new(false);
     static DONE: AtomicBool = AtomicBool::new(false);
+    static STOP_EVENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-    /// Ctrl+C, nút X, đăng xuất hay tắt máy: báo vòng lặp dừng, rồi chờ (tối đa ~4s)
-    /// cho đến khi đã khôi phục xong. Khi bấm nút X, Windows đóng chương trình ngay lúc
-    /// hàm này trả về, nên phải chờ ở đây.
-    unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> BOOL {
+    fn signal_stop() {
         STOP.store(true, Ordering::SeqCst);
+        let ev = STOP_EVENT.load(Ordering::SeqCst);
+        if !ev.is_null() {
+            unsafe {
+                SetEvent(ev);
+            }
+        }
+    }
+
+    fn wait_done() {
         for _ in 0..40 {
             if DONE.load(Ordering::SeqCst) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// Ctrl+C, nút X, đăng xuất hay tắt máy: báo vòng lặp dừng, rồi chờ (tối đa ~4s)
+    /// cho đến khi đã khôi phục xong. Khi bấm nút X, Windows đóng chương trình ngay lúc
+    /// hàm này trả về, nên phải chờ ở đây.
+    unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> BOOL {
+        signal_stop();
+        wait_done();
         1
+    }
+
+    /// Khi chạy ẩn không có console, SetConsoleCtrlHandler không nhận được sự kiện đăng xuất
+    /// hay tắt máy. Cửa sổ ẩn trên luồng riêng sẽ nhận WM_QUERYENDSESSION / WM_ENDSESSION để
+    /// đặt STOP và chờ khôi phục xong trước khi Windows tắt tiến trình.
+    unsafe extern "system" fn shutdown_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            // Chỉ trả lời "đồng ý"; app khác có thể hủy việc tắt máy, nên chưa dừng ở đây.
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    signal_stop();
+                    wait_done();
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn start_shutdown_listener() {
+        std::thread::spawn(|| unsafe {
+            let class_name: Vec<u16> = "RamGuardShutdown\0".encode_utf16().collect();
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(shutdown_wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class_name.as_ptr();
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let mut msg: MSG = zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            }
+        });
+    }
+
+    /// Tạo sự kiện dừng có tên `Local\RamGuard.Stop` (manual-reset) cho bản đang theo dõi.
+    fn create_stop_event() -> Option<HANDLE> {
+        let name: Vec<u16> = STOP_EVENT_NAME.encode_utf16().collect();
+        unsafe {
+            let h = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            ResetEvent(h);
+            STOP_EVENT.store(h, Ordering::SeqCst);
+            Some(h)
+        }
+    }
+
+    fn open_stop_event() -> Option<HANDLE> {
+        let name: Vec<u16> = STOP_EVENT_NAME.encode_utf16().collect();
+        unsafe {
+            let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+            (!h.is_null()).then_some(h)
+        }
     }
 
     struct Config {
@@ -228,6 +329,8 @@ mod win {
         full_restore: bool,
         /// Chế độ theo dõi chỉ trim khi RAM máy dùng >= N%. 0 = luôn trim.
         trim_above: u32,
+        /// Giới hạn RAM mỗi app chạy nền (MB): vượt mức này thì trim dù RAM máy chưa cao. 0 = tắt.
+        cap_mb: u64,
         /// Giữ bình thường app đang gọi voice / phát âm thanh.
         audio: bool,
         /// Tên exe của game. RamGuard chỉ ĐỌC tên trong danh sách tiến trình để biết game đang
@@ -243,6 +346,10 @@ mod win {
         agy: Option<String>,
         /// App do AI thêm trong phiên này: trả về bình thường hoàn toàn khi thoát.
         ai_added: Vec<String>,
+        /// Chạy ẩn không cửa sổ console (--an).
+        hidden: bool,
+        /// Cờ nội bộ đánh dấu tiến trình con đã tách khỏi console (--an-child).
+        hidden_child: bool,
     }
 
     /// Tiến trình game, launcher và anti-cheat: RamGuard KHÔNG BAO GIỜ mở handle hay chỉnh
@@ -302,6 +409,8 @@ Cách dùng: ramguard.exe [tùy chọn]
   --trim-every N       Trim lại mỗi N giây khi app vẫn chạy nền (mặc định 300)
   --trim-above N       Chỉ trim khi RAM máy đã dùng >= N% (mặc định 80; 0 = luôn trim).
                        Lượt chạy 1 lần lúc mở exe và --once thì luôn trim.
+  --cap-mb N           Giới hạn RAM mỗi app chạy nền: vượt N MB thì trim ngay cả khi RAM máy
+                       chưa tới --trim-above (mặc định 300; 0 = tắt)
   --no-trim            Không trim RAM, chỉ hạ mức ưu tiên
   --no-eco             Không bật Efficiency mode
   --no-audio-detect    Tắt nhận biết gọi voice (mặc định: app đang gọi/phát âm thanh
@@ -321,6 +430,8 @@ Cách dùng: ramguard.exe [tùy chọn]
                        Chế độ chơi game: khi game đang chạy, trim app nền ngay (bỏ qua
                        ngưỡng RAM) và siết thêm --game-apps. Game, launcher và anti-cheat
                        KHÔNG bao giờ bị chạm tới.
+  --an                 Chạy ẩn không cửa sổ (tiết kiệm RAM của cửa sổ console).
+                       Mở lại ramguard.exe để tắt bản đang chạy ẩn
   --once               Chỉ áp dụng một lần cho app đang chạy nền rồi thoát
   --full-restore       Khi thoát, trả app về bình thường hoàn toàn
                        (mặc định: giữ ưu tiên bộ nhớ thấp như sau khi chạy --once)
@@ -351,6 +462,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
             restore: false,
             full_restore: false,
             trim_above: 80,
+            cap_mb: 300,
             audio: true,
             games: vec!["league of legends.exe".into(), "fczf.exe".into()],
             game_apps: vec![
@@ -364,6 +476,8 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
             ai_model: "gemini-4-carbon-low".into(),
             agy: None,
             ai_added: Vec::new(),
+            hidden: false,
+            hidden_child: false,
         };
         let list = |v: Option<String>| -> Vec<String> {
             v.unwrap_or_default()
@@ -373,9 +487,9 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 .collect()
         };
         let mut args = std::env::args().skip(1);
-        let num = |v: Option<String>, name: &str| -> u64 {
+        let num = |v: Option<String>, name: &str, min: u64| -> u64 {
             match v.and_then(|s| s.parse::<u64>().ok()) {
-                Some(n) if n > 0 => n,
+                Some(n) if n >= min => n,
                 _ => {
                     eprintln!("Giá trị không hợp lệ cho {name}");
                     std::process::exit(2)
@@ -396,13 +510,19 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                         std::process::exit(2)
                     }
                 }
-                "--interval" => c.interval = num(args.next(), "--interval"),
-                "--trim-every" => c.trim_every = num(args.next(), "--trim-every"),
+                "--interval" => c.interval = num(args.next(), "--interval", 1),
+                "--trim-every" => c.trim_every = num(args.next(), "--trim-every", 1),
+                "--cap-mb" => c.cap_mb = num(args.next(), "--cap-mb", 0),
                 "--no-trim" => c.trim = false,
                 "--no-eco" => c.eco = false,
                 "--once" => c.once = true,
                 "--restore" => c.restore = true,
                 "--full-restore" => c.full_restore = true,
+                "--an" => c.hidden = true,
+                "--an-child" => {
+                    c.hidden = true;
+                    c.hidden_child = true;
+                }
                 "--trim-above" => {
                     c.trim_above = match args.next().and_then(|s| s.parse::<u32>().ok()) {
                         Some(n) if n <= 100 => n,
@@ -417,7 +537,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 "--game-apps" => c.game_apps = list(args.next()),
                 "--no-game-mode" => c.game_mode = false,
                 "--ai" => c.ai = true,
-                "--ai-every" => c.ai_every = num(args.next(), "--ai-every").max(300),
+                "--ai-every" => c.ai_every = num(args.next(), "--ai-every", 1).max(300),
                 "--ai-model" | "--agy" => {
                     let v = args.next().unwrap_or_default();
                     if v.trim().is_empty() {
@@ -436,6 +556,10 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                     std::process::exit(2)
                 }
             }
+        }
+        if c.once || c.restore {
+            c.hidden = false;
+            c.hidden_child = false;
         }
         // Lớp bảo vệ cuối: bỏ mọi tiến trình game / launcher / anti-cheat khỏi danh sách sẽ chỉnh.
         let games = c.games.clone();
@@ -594,6 +718,12 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         }
     }
 
+    fn trim_self() {
+        unsafe {
+            SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+        }
+    }
+
     fn mb(b: u64) -> u64 {
         b / (1024 * 1024)
     }
@@ -610,6 +740,9 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
     struct AppState {
         background: Option<bool>,
         last_trim: Option<Instant>,
+        last_cap_check: Option<Instant>,
+        /// RAM (MB) đo ngay sau lần trim gần nhất: chỉ trim theo giới hạn khi app phình lại đáng kể.
+        after_trim_mb: u64,
         known_pids: HashSet<u32>,
         /// Còn bao nhiêu lượt im lặng nữa mới hết coi là "đang gọi".
         audio_hold: u8,
@@ -729,11 +862,19 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         states
     }
 
-    /// Ngủ `secs` giây, chia nhỏ 200ms để phản hồi Ctrl+C nhanh. Trả về false nếu phải dừng.
+    /// Ngủ `secs` giây, chia nhỏ 200ms để phản hồi Ctrl+C hoặc sự kiện dừng nhanh. Trả về false nếu phải dừng.
     fn wait_or_stop(secs: u64) -> bool {
         let until = Instant::now() + Duration::from_secs(secs);
+        let ev = STOP_EVENT.load(Ordering::SeqCst);
         while Instant::now() < until && !STOP.load(Ordering::SeqCst) {
-            sleep(Duration::from_millis(200));
+            if !ev.is_null() {
+                if unsafe { WaitForSingleObject(ev, 200) } == WAIT_OBJECT_0 {
+                    STOP.store(true, Ordering::SeqCst);
+                    break;
+                }
+            } else {
+                sleep(Duration::from_millis(200));
+            }
         }
         !STOP.load(Ordering::SeqCst)
     }
@@ -749,6 +890,9 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         };
         unsafe {
             let h = GetStdHandle(STD_INPUT_HANDLE);
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return None;
+            }
             let mut mode = 0;
             if GetConsoleMode(h, &mut mode) != 0 {
                 SetConsoleMode(h, (mode & !ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS);
@@ -762,16 +906,170 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         use windows_sys::Win32::System::Console::{GetStdHandle, SetConsoleMode, STD_INPUT_HANDLE};
         if let Some(mode) = saved {
             unsafe {
-                SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode);
+                let h = GetStdHandle(STD_INPUT_HANDLE);
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    SetConsoleMode(h, mode);
+                }
             }
         }
+    }
+
+    /// Bọc một tham số dòng lệnh trong dấu ngoặc kép và escape các dấu `"` bên trong
+    /// (cùng các dấu `\` đứng ngay trước `"`) theo quy tắc dòng lệnh của Windows.
+    fn append_quoted_wide(cmd: &mut Vec<u16>, arg: &std::ffi::OsStr) {
+        use std::os::windows::ffi::OsStrExt;
+        const QUOTE: u16 = b'"' as u16;
+        const BSLASH: u16 = b'\\' as u16;
+        cmd.push(QUOTE);
+        let mut bs = 0usize;
+        for u in arg.encode_wide() {
+            if u == BSLASH {
+                bs += 1;
+            } else if u == QUOTE {
+                cmd.extend(std::iter::repeat(BSLASH).take(bs * 2 + 1));
+                cmd.push(QUOTE);
+                bs = 0;
+            } else {
+                cmd.extend(std::iter::repeat(BSLASH).take(bs));
+                bs = 0;
+                cmd.push(u);
+            }
+        }
+        cmd.extend(std::iter::repeat(BSLASH).take(bs * 2));
+        cmd.push(QUOTE);
+    }
+
+    /// Mở lại chính ramguard.exe với cùng tham số kèm `--an-child`, tách khỏi console để không tốn RAM cho conhost.
+    fn relaunch_hidden() -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("không lấy được đường dẫn ramguard.exe: {e}"))?;
+        let exe_w: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut cmd_w: Vec<u16> = Vec::new();
+        append_quoted_wide(&mut cmd_w, exe.as_os_str());
+        for arg in std::env::args_os().skip(1) {
+            cmd_w.push(b' ' as u16);
+            append_quoted_wide(&mut cmd_w, &arg);
+        }
+        cmd_w.push(b' ' as u16);
+        append_quoted_wide(&mut cmd_w, std::ffi::OsStr::new("--an-child"));
+        cmd_w.push(0);
+
+        unsafe {
+            let mut si: STARTUPINFOW = zeroed();
+            si.cb = size_of::<STARTUPINFOW>() as u32;
+            let mut pi: PROCESS_INFORMATION = zeroed();
+            // Tách khỏi job của cửa sổ đã mở nó (một số terminal tắt cả cây tiến trình khi đóng),
+            // nếu Windows không cho thì chạy không tách.
+            let mut cmd_retry = cmd_w.clone();
+            let mut ok = CreateProcessW(
+                exe_w.as_ptr(),
+                cmd_w.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            );
+            if ok == 0 {
+                ok = CreateProcessW(
+                    exe_w.as_ptr(),
+                    cmd_retry.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    DETACHED_PROCESS,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &si,
+                    &mut pi,
+                );
+            }
+            if ok == 0 {
+                return Err(format!("CreateProcessW lỗi {}", GetLastError()));
+            }
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+        Ok(())
+    }
+
+    fn stdin_available() -> bool {
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            !h.is_null() && h != INVALID_HANDLE_VALUE
+        }
+    }
+
+    /// Đã có bản RamGuard khác đang chạy: nếu có stdin và mở được sự kiện dừng, cho phép người dùng tắt nó.
+    fn handle_already_running() -> ! {
+        use std::io::Write;
+        if stdin_available() {
+            if let Some(ev) = open_stop_event() {
+                print!("RamGuard đang chạy (có thể đang chạy ẩn). Nhấn Y rồi Enter để tắt nó, hoặc Enter để giữ nguyên: ");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                match std::io::stdin().read_line(&mut line) {
+                    Ok(0) | Err(_) => unsafe {
+                        CloseHandle(ev);
+                    },
+                    Ok(_) if line.trim().trim_start_matches('\u{feff}').trim().eq_ignore_ascii_case("y") => {
+                        unsafe {
+                            SetEvent(ev);
+                            CloseHandle(ev);
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(8);
+                        let mut released = false;
+                        loop {
+                            if let Some(h) = single_instance() {
+                                unsafe {
+                                    CloseHandle(h);
+                                }
+                                released = true;
+                                break;
+                            }
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            sleep(Duration::from_millis(200));
+                        }
+                        if released {
+                            println!("Đã tắt RamGuard và trả Zalo/Discord về bình thường.");
+                            sleep(Duration::from_secs(3));
+                            std::process::exit(0);
+                        } else {
+                            println!("Đã gửi lệnh tắt nhưng bản đang chạy chưa thoát kịp sau 8 giây.");
+                            sleep(Duration::from_secs(3));
+                            std::process::exit(1);
+                        }
+                    }
+                    Ok(_) => {
+                        unsafe {
+                            CloseHandle(ev);
+                        }
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        println!("RamGuard đã đang chạy ở một cửa sổ khác. Cửa sổ này tự đóng sau 5 giây...");
+        sleep(Duration::from_secs(5));
+        std::process::exit(1);
     }
 
     /// RamGuard tự đặt ưu tiên CPU cao hơn bình thường một chút: khi máy chạy 100% CPU nó vẫn
     /// kịp trả Discord/Zalo về bình thường lúc bạn mở lên. RamGuard ngủ gần như suốt nên không
     /// tốn CPU của ai.
     fn raise_own_priority() {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, ABOVE_NORMAL_PRIORITY_CLASS};
+        use windows_sys::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS;
         unsafe {
             SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
         }
@@ -874,7 +1172,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         let snapshot = serde_json::json!({
             "ram_load_percent": memory_load(),
             "game_running": game,
-            "settings": { "trim_above": cfg.trim_above, "eco": cfg.eco },
+            "settings": { "trim_above": cfg.trim_above, "cap_mb": cfg.cap_mb, "eco": cfg.eco },
             "managed_apps_running": managed_now,
             "candidates": top.iter().map(|(n, m, c)| serde_json::json!({
                 "exe": n, "ram_mb": m, "processes": c
@@ -885,7 +1183,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
             "You are the tuning advisor inside RamGuard, a Windows tool that keeps background apps light so the foreground app and games stay smooth. \
 Do NOT use any tools; answer only from the data below.\n\
 RamGuard applies to MANAGED apps while they are in the background: low memory priority, Windows Efficiency mode (if eco=true), \
-and a working-set trim when RAM load >= trim_above (always during a game). Apps are restored instantly when the user opens them or when they play audio.\n\
+and a working-set trim when RAM load >= trim_above, when an app exceeds its per-app cap cap_mb MB (if cap_mb > 0), or during a game. Apps are restored instantly when the user opens them or when they play audio.\n\
 You may ONLY: (1) add up to 3 exe names from \"candidates\" to the managed list; (2) set trim_above to an integer 60-95, or null to keep it; \
 (3) set eco true/false, or null to keep it. Prefer few or no changes. Good picks: heavy idle background apps (launchers, chat apps, updaters, cloud sync, \
 browsers only if very large). Never pick apps that must stay responsive in the background (screen recorders/streaming like OBS, VPN, remote desktop, \
@@ -1140,18 +1438,47 @@ DATA: {}",
             return;
         }
 
+        if cfg.hidden && !cfg.hidden_child {
+            // Đã có bản đang chạy: hỏi tắt nó thay vì báo "đã chạy ẩn" mà thật ra không chạy gì.
+            match single_instance() {
+                Some(h) => unsafe {
+                    CloseHandle(h);
+                },
+                None => handle_already_running(),
+            }
+            match relaunch_hidden() {
+                Ok(()) => {
+                    println!("RamGuard đã chạy ẩn. Mở lại ramguard.exe để tắt.");
+                    sleep(Duration::from_secs(2));
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("Không chạy ẩn được ({e}), tiếp tục chạy bình thường trong cửa sổ này.");
+                    cfg.hidden = false;
+                }
+            }
+        }
+
         // Hai bản chạy song song sẽ giành nhau chỉnh app, bản nào thoát trước sẽ
         // trả app về bình thường trong khi bản kia vẫn đang chạy.
         let Some(instance) = single_instance() else {
-            println!("RamGuard đã đang chạy ở một cửa sổ khác. Cửa sổ này tự đóng sau 5 giây...");
-            sleep(Duration::from_secs(5));
-            std::process::exit(1);
+            handle_already_running();
         };
 
-        unsafe {
-            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        let stop_event = if cfg.once { None } else { create_stop_event() };
+        // Cả khi có console: RamGuard dùng user32 nên Windows không gửi sự kiện đăng xuất /
+        // tắt máy qua SetConsoleCtrlHandler; cửa sổ ẩn này nhận thay.
+        if !cfg.once {
+            start_shutdown_listener();
         }
-        let console_mode = disable_quick_edit();
+        let console_mode = if cfg.hidden_child {
+            None
+        } else {
+            unsafe {
+                SetConsoleCtrlHandler(Some(on_ctrl), 1);
+            }
+            disable_quick_edit()
+        };
         if cfg.audio {
             start_audio_worker();
         }
@@ -1171,6 +1498,11 @@ DATA: {}",
                 cfg.apps.join(", ")
             );
         } else {
+            let cap_note = if cfg.cap_mb > 0 {
+                format!(" (hoặc khi app nền vượt {} MB)", cfg.cap_mb)
+            } else {
+                String::new()
+            };
             println!("RamGuard đang chạy. Theo dõi: {}", cfg.apps.join(", "));
             println!(
             "Kiểm tra mỗi {}s | Trim: {} | Efficiency mode: {} | Nhận biết gọi voice: {}\nNhấn Ctrl+C để thoát{}.\n",
@@ -1178,13 +1510,14 @@ DATA: {}",
             if !cfg.trim {
                 "tắt".to_string()
             } else if cfg.trim_above == 0 {
-                format!("mỗi {}s khi chạy nền", cfg.trim_every)
+                format!("mỗi {}s khi chạy nền{}", cfg.trim_every, cap_note)
             } else {
                 format!(
-                    "mỗi {}s khi chạy nền và RAM máy dùng >= {}% (hiện {}%)",
+                    "mỗi {}s khi chạy nền và RAM máy dùng >= {}% (hiện {}%){}",
                     cfg.trim_every,
                     cfg.trim_above,
-                    memory_load()
+                    memory_load(),
+                    cap_note
                 )
             },
             if cfg.eco { "bật khi chạy nền" } else { "tắt" },
@@ -1211,8 +1544,11 @@ DATA: {}",
         let mut states: HashMap<String, AppState> = if cfg.once {
             HashMap::new()
         } else {
-            startup_once(&cfg)
+            let s = startup_once(&cfg);
+            trim_self();
+            s
         };
+        let mut last_self_trim = Instant::now();
         let mut gaming = false;
 
         // AI: chạy trên luồng riêng; lần hỏi đầu sau 20 giây để máy ổn định.
@@ -1357,7 +1693,28 @@ DATA: {}",
                 // last_trim = None khi app mới xuất hiện hoặc vừa từ "đang dùng" xuống nền,
                 // nên `due` đã bao gồm trường hợp vừa xuống nền. Lượt chạy 1 lần lúc mở exe
                 // đặt sẵn last_trim để không trim hai lần liền.
-                let trim_now = is_bg && cfg.trim && due && low_ram;
+                let mut trim_now = is_bg && cfg.trim && due && low_ram;
+                // Giới hạn RAM mỗi app: ngay cả khi RAM máy chưa tới --trim-above, nếu một app nền
+                // phình quá --cap-mb thì vẫn trim (kiểm tra tối đa 15s/lần, cách lần trim trước >= 60s).
+                let mut over_cap = false;
+                if !cfg.once
+                    && is_bg
+                    && cfg.trim
+                    && cfg.cap_mb > 0
+                    && !trim_now
+                    && st.last_cap_check.map_or(true, |t| t.elapsed().as_secs() >= 15)
+                    && st.last_trim.map_or(true, |t| t.elapsed().as_secs() >= 60)
+                {
+                    st.last_cap_check = Some(Instant::now());
+                    let ws: u64 = pids.iter().map(|&pid| query_working_set(pid)).sum();
+                    // App không thể xuống dưới giới hạn (vd. Discord ~400 MB) sẽ không bị trim mỗi
+                    // phút: chỉ trim khi đã phình thêm ít nhất max(64, cap/4) MB so với sau lần trim trước.
+                    let grow = (cfg.cap_mb / 4).max(64);
+                    if mb(ws) > cfg.cap_mb && mb(ws) > st.after_trim_mb + grow {
+                        over_cap = true;
+                        trim_now = true;
+                    }
+                }
                 if !changed && !trim_now {
                     // Không có gì phải làm: không mở tiến trình nào.
                     st.background = Some(is_bg);
@@ -1379,13 +1736,25 @@ DATA: {}",
                     }
                     st.last_trim = Some(Instant::now());
                     let after: u64 = handles.iter().map(working_set).sum();
-                    println!(
-                        "[{}] {:<18} chạy nền -> trim: {} MB -> {} MB",
-                        now(),
-                        app,
-                        mb(before),
-                        mb(after)
-                    );
+                    st.after_trim_mb = mb(after);
+                    if over_cap {
+                        println!(
+                            "[{}] {:<18} vượt {} MB -> trim: {} MB -> {} MB",
+                            now(),
+                            app,
+                            cfg.cap_mb,
+                            mb(before),
+                            mb(after)
+                        );
+                    } else {
+                        println!(
+                            "[{}] {:<18} chạy nền -> trim: {} MB -> {} MB",
+                            now(),
+                            app,
+                            mb(before),
+                            mb(after)
+                        );
+                    }
                 } else if changed {
                     println!(
                         "[{}] {:<18} {} ({} MB)",
@@ -1422,6 +1791,11 @@ DATA: {}",
                 break;
             }
 
+            if last_self_trim.elapsed() >= Duration::from_secs(60) {
+                trim_self();
+                last_self_trim = Instant::now();
+            }
+
             if !wait_or_stop(cfg.interval) {
                 break;
             }
@@ -1443,8 +1817,15 @@ DATA: {}",
             }
         }
         // Mọi đường thoát (kể cả --once dừng giữa chừng) đều tới đây: trả lại console và báo
-        // cho on_ctrl biết đã xong, để nút X / Ctrl+C không phải chờ hết 4 giây.
+        // cho on_ctrl / cửa sổ ẩn biết đã xong, để nút X / Ctrl+C / tắt máy không phải chờ hết 4 giây.
         restore_console_mode(console_mode);
+        // Không đóng stop_event: luồng Ctrl/tắt máy có thể đang SetEvent; Windows tự đóng khi thoát.
+        let _ = stop_event;
+        if !cfg.once {
+            unsafe {
+                CloseHandle(instance);
+            }
+        }
         DONE.store(true, Ordering::SeqCst);
     }
 }

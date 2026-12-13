@@ -10,7 +10,7 @@ Giảm RAM và CPU cho **Zalo** và **Discord** khi chúng chạy nền trên Wi
 
 | App đang... | RamGuard làm gì |
 |---|---|
-| **Chạy nền** (bạn không dùng cửa sổ đó) | Ưu tiên bộ nhớ thấp, bật Efficiency mode. (Ưu tiên CPU chỉ bị hạ khi đang chơi game.) Trim RAM khi xuống nền và 5 phút một lần, **nhưng chỉ khi máy đã dùng từ 80% RAM trở lên** (đổi bằng `--trim-above N`) |
+| **Chạy nền** (bạn không dùng cửa sổ đó) | Ưu tiên bộ nhớ thấp, bật Efficiency mode. (Ưu tiên CPU chỉ bị hạ khi đang chơi game.) Trim RAM khi xuống nền và 5 phút một lần **chỉ khi máy đã dùng từ 80% RAM trở lên** (đổi bằng `--trim-above N`), hoặc **khi riêng app nền đó vượt 300 MB** (đổi bằng `--cap-mb N`, `0` = tắt) |
 | **Đang gọi voice / phát âm thanh** (Discord, Zalo) | Trả về bình thường **ngay** khi có âm thanh (đầu cuộc gọi không bị rè); chỉ hạ lại sau khi im lặng khoảng 6 giây |
 | **Được mở lên dùng** | Trả về bình thường ngay (trong vòng 3 giây) |
 | **Lúc vừa mở `ramguard.exe`** | Tự chạy luôn lượt "chạy 1 lần": hạ ưu tiên bộ nhớ + trim RAM ngay, in số MB trước/sau |
@@ -73,6 +73,8 @@ Nhấp đúp `ramguard.exe`, hoặc chạy trong PowerShell:
 
 ```
 .\ramguard.exe                 # chạy với mặc định
+.\ramguard.exe --an            # chạy ẩn không cửa sổ (tiết kiệm RAM của console)
+.\ramguard.exe --cap-mb 400    # giới hạn RAM mỗi app nền 400 MB (mặc định 300; 0 = tắt)
 .\ramguard.exe --trim-above 0  # trim theo nhịp như bản cũ, không cần chờ máy thiếu RAM
 .\ramguard.exe --no-eco        # không bật Efficiency mode
 .\ramguard.exe --help          # xem tất cả tùy chọn
@@ -80,9 +82,17 @@ Nhấp đúp `ramguard.exe`, hoặc chạy trong PowerShell:
 .\ramguard.exe --restore       # trả Zalo/Discord về bình thường
 ```
 
-Chỉ chạy được một cửa sổ RamGuard theo dõi tại một thời điểm; mở thêm sẽ báo "đã đang chạy" rồi tự đóng.
+Chỉ chạy được một bản RamGuard theo dõi tại một thời điểm; mở lại `ramguard.exe` khi đã có bản đang chạy sẽ cho phép nhấn `Y` để tắt bản đó hoặc Enter để giữ nguyên.
 
 Windows SmartScreen có thể cảnh báo vì file chưa được ký số. Bấm **More info → Run anyway**, hoặc tự build từ mã nguồn.
+
+## Chạy ẩn để tiết kiệm RAM
+
+Bản thân cửa sổ console (`conhost.exe` hoặc Windows Terminal) tốn thêm khoảng 16–35 MB RAM. Để chạy theo dõi mà không cần giữ cửa sổ:
+
+- Nhấp đúp **`RamGuard-chay-an.bat`** (tương đương `ramguard.exe --an`). RamGuard sẽ chuyển sang chạy ẩn không cửa sổ rồi tự đóng khung thông báo sau 2 giây.
+- **Cách tắt:** mở lại `ramguard.exe`, nhấn **`Y`** rồi **Enter** — bản đang chạy ẩn sẽ khôi phục Zalo/Discord và thoát sạch.
+- Trong chế độ theo dõi, RamGuard cũng tự trim bộ nhớ của chính mình sau khi khởi động và mỗi phút một lần.
 
 ## Chạy một lần rồi tắt
 
@@ -102,4 +112,4 @@ Hiệu lực kéo dài tới khi bạn tắt và mở lại Zalo/Discord. Chế 
 
 ## Tự chạy khi mở máy
 
-Nhấn `Win + R`, gõ `shell:startup`, rồi tạo shortcut tới `ramguard.exe` trong thư mục vừa mở. Trong Properties của shortcut, đặt **Run: Minimized**.
+Nhấn `Win + R`, gõ `shell:startup`, rồi tạo shortcut tới `RamGuard-chay-an.bat` (hoặc tới `ramguard.exe`, trong Properties đặt **Run: Minimized**) trong thư mục vừa mở.
