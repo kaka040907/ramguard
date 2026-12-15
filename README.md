@@ -37,6 +37,20 @@ Mức tăng FPS phụ thuộc máy: rõ nhất trên máy 8 GB RAM hoặc CPU 4 
 
 Lưu ý: "trim" chỉ làm con số RAM giảm tạm thời. Phần mang lại lợi ích thật là **ưu tiên bộ nhớ thấp**: khi máy thiếu RAM, Windows sẽ lấy lại RAM từ Zalo/Discord trước, không lấy của game hay trình duyệt.
 
+## AI app thu xuống khay (Claude, Gemini, Antigravity)
+
+Các ứng dụng AI trên desktop (`claude.exe`, `gemini.exe`, `antigravity.exe`) thường không thoát hẳn khi bạn bấm nút **X** mà ẩn xuống khay hệ thống và giữ 0,3–2 GB RAM.
+
+- Khi không còn cửa sổ nào của app đang hiện (và không phát âm thanh) trong 3 lượt liên tiếp, RamGuard **chỉ hạ ưu tiên bộ nhớ** và **trim RAM** một lần (bỏ qua ngưỡng `--trim-above`; nếu vẫn phình vượt `--cap-mb` thì trim tiếp theo giới hạn).
+- **Không đóng hay tắt (kill) app**, **không bật Efficiency mode** và **không hạ ưu tiên CPU** (kể cả khi đang chơi game), để các phiên agent chạy nền như Claude Code vẫn giữ nguyên tốc độ.
+- Khi bạn mở lại cửa sổ app (hoặc khi thoát RamGuard / chạy `--restore`), ưu tiên bộ nhớ được trả về bình thường ngay.
+- Tùy chỉnh hoặc tắt tính năng này:
+
+```
+.\ramguard.exe --tray-apps "claude.exe,gemini.exe"
+.\ramguard.exe --tray-apps ""   # tắt tính năng AI app thu xuống khay
+```
+
 ## AI tự quản lý (tùy chọn, `--ai`)
 
 Cần Antigravity CLI (`agy`) đã cài và đăng nhập. Chạy:

@@ -48,7 +48,8 @@ mod win {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcess, OpenEventW, OpenProcess,
-        ProcessMemoryPriority, ProcessPowerThrottling, ResetEvent, SetEvent, SetPriorityClass,
+        ProcessMemoryPriority, ProcessPowerThrottling, QueryFullProcessImageNameW, ResetEvent,
+        SetEvent, SetPriorityClass,
         SetProcessInformation, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB,
         DETACHED_PROCESS, EVENT_MODIFY_STATE, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
         MEMORY_PRIORITY_NORMAL, NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION,
@@ -57,9 +58,9 @@ mod win {
         PROCESS_SET_QUOTA, STARTUPINFOW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-        GetWindowThreadProcessId, RegisterClassW, MSG, WM_ENDSESSION, WM_QUERYENDSESSION,
-        WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GetForegroundWindow,
+        GetMessageW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+        RegisterClassW, MSG, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
     };
 
     /// Giữ một mutex có tên suốt thời gian chạy. Trả về None nếu đã có bản RamGuard khác chạy.
@@ -339,6 +340,8 @@ mod win {
         /// App chỉ bị siết khi đang chơi game (launcher nền như Steam, Epic).
         game_apps: Vec<String>,
         game_mode: bool,
+        /// AI app thu xuống khay khi bấm X: chỉ hạ ưu tiên bộ nhớ + trim, không làm chậm CPU.
+        tray_apps: Vec<String>,
         /// AI tự quản lý qua Antigravity CLI (agy). Tắt mặc định.
         ai: bool,
         ai_every: u64,
@@ -419,6 +422,8 @@ Cách dùng: ramguard.exe [tùy chọn]
   --game-apps a,b      App chỉ bị siết khi đang chơi game
                        (mặc định: steamwebhelper.exe,epicgameslauncher.exe,epicwebhelper.exe)
   --no-game-mode       Tắt chế độ chơi game
+  --tray-apps a,b      AI app thu xuống khay khi bấm X: giảm RAM nhưng không làm chậm
+                       (mặc định: claude.exe,gemini.exe,antigravity.exe; rỗng = tắt)
   --ai                 Bật AI tự quản lý (cần Antigravity CLI 'agy' đã đăng nhập).
                        Lúc mở, mỗi 30 phút và mỗi khi vào game, RamGuard gửi cho AI:
                        tên các app nền + MB RAM, % RAM máy, game đang chạy. AI chỉ được:
@@ -471,6 +476,11 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 "epicwebhelper.exe".into(),
             ],
             game_mode: true,
+            tray_apps: vec![
+                "claude.exe".into(),
+                "gemini.exe".into(),
+                "antigravity.exe".into(),
+            ],
             ai: false,
             ai_every: 1800,
             ai_model: "gemini-4-carbon-low".into(),
@@ -536,6 +546,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 "--games" => c.games = list(args.next()),
                 "--game-apps" => c.game_apps = list(args.next()),
                 "--no-game-mode" => c.game_mode = false,
+                "--tray-apps" => c.tray_apps = list(args.next()),
                 "--ai" => c.ai = true,
                 "--ai-every" => c.ai_every = num(args.next(), "--ai-every", 1).max(300),
                 "--ai-model" | "--agy" => {
@@ -563,7 +574,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         }
         // Lớp bảo vệ cuối: bỏ mọi tiến trình game / launcher / anti-cheat khỏi danh sách sẽ chỉnh.
         let games = c.games.clone();
-        for v in [&mut c.apps, &mut c.game_apps] {
+        for v in [&mut c.apps, &mut c.game_apps, &mut c.tray_apps] {
             v.retain(|a| {
                 let bad = is_protected(a, &games);
                 if bad {
@@ -576,9 +587,12 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
             eprintln!("Không còn app nào để theo dõi.");
             std::process::exit(2)
         }
-        // App đã có trong --apps thì do vòng chính lo, không xử lý thêm như app chơi game.
+        // App đã có trong --apps thì do vòng chính lo, không xử lý thêm như app chơi game hay app khay.
         let apps = c.apps.clone();
-        c.game_apps.retain(|a| !apps.contains(a));
+        c.tray_apps.retain(|a| !apps.contains(a));
+        let tray_apps = c.tray_apps.clone();
+        c.game_apps
+            .retain(|a| !apps.contains(a) && !tray_apps.contains(a));
         if c.games.is_empty() {
             c.game_mode = false;
         }
@@ -628,6 +642,27 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         }
     }
 
+    /// PID của mọi tiến trình đang có ít nhất một cửa sổ chính hiện ra (kể cả đang thu nhỏ
+    /// xuống thanh tác vụ; cửa sổ ẩn xuống khay khi bấm X thì không tính).
+    fn visible_window_pids() -> HashSet<u32> {
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) != 0 && GetWindowTextLengthW(hwnd) > 0 {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != 0 {
+                    let out = &mut *(lparam as *mut HashSet<u32>);
+                    out.insert(pid);
+                }
+            }
+            1
+        }
+        let mut out = HashSet::new();
+        unsafe {
+            EnumWindows(Some(cb), &mut out as *mut HashSet<u32> as LPARAM);
+        }
+        out
+    }
+
     struct Proc(HANDLE);
     impl Drop for Proc {
         fn drop(&mut self) {
@@ -660,13 +695,11 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         }
     }
 
-    /// background = true: hạ ưu tiên; false: trả về bình thường.
-    /// lower_cpu: hạ ưu tiên CPU xuống Below normal. Chỉ dùng khi đang chơi game; lúc khác
-    /// không hạ CPU, vì khi máy chạy 100% CPU việc này dễ làm Discord/Zalo giật.
-    fn set_mode(p: &Proc, background: bool, eco: bool, lower_cpu: bool) {
+    /// Chỉ đổi ưu tiên bộ nhớ (không chạm tới Efficiency mode hay ưu tiên CPU).
+    fn set_memory_priority(p: &Proc, low: bool) {
         unsafe {
             let mp = MEMORY_PRIORITY_INFORMATION {
-                MemoryPriority: if background {
+                MemoryPriority: if low {
                     MEMORY_PRIORITY_LOW
                 } else {
                     MEMORY_PRIORITY_NORMAL
@@ -678,7 +711,15 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 &mp as *const _ as *const c_void,
                 size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
             );
+        }
+    }
 
+    /// background = true: hạ ưu tiên; false: trả về bình thường.
+    /// lower_cpu: hạ ưu tiên CPU xuống Below normal. Chỉ dùng khi đang chơi game; lúc khác
+    /// không hạ CPU, vì khi máy chạy 100% CPU việc này dễ làm Discord/Zalo giật.
+    fn set_mode(p: &Proc, background: bool, eco: bool, lower_cpu: bool) {
+        set_memory_priority(p, background);
+        unsafe {
             let on = background && eco;
             let pt = PROCESS_POWER_THROTTLING_STATE {
                 Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -746,12 +787,114 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         known_pids: HashSet<u32>,
         /// Còn bao nhiêu lượt im lặng nữa mới hết coi là "đang gọi".
         audio_hold: u8,
+        /// Số lượt liên tiếp thấy AI app không có cửa sổ (đủ 3 lượt mới coi là đã đóng xuống khay).
+        closed_ticks: u8,
     }
 
-    /// Trả mọi tiến trình của các app về bình thường.
-    fn restore_all(cfg: &Config) {
-        restore_names(&cfg.apps);
-        restore_names(&cfg.game_apps);
+    /// Nhận diện phần "desktop" của AI app khi trùng tên exe với tiến trình khác (vd. Claude
+    /// desktop và Claude Code CLI đều là claude.exe). Chỉ sống trong một lần chạy RamGuard.
+    #[derive(Default)]
+    struct TrayCtx {
+        /// App -> đường dẫn exe (viết thường) của các tiến trình đã từng hiện cửa sổ hoặc đang foreground.
+        learned: HashMap<String, HashSet<String>>,
+        /// pid -> đường dẫn exe, chỉ tra khi pid chưa được phân loại; pid đã thoát bị bỏ mỗi lượt.
+        paths: HashMap<u32, Option<String>>,
+    }
+
+    impl TrayCtx {
+        fn path_of(&mut self, pid: u32) -> Option<String> {
+            self.paths.entry(pid).or_insert_with(|| image_path(pid)).clone()
+        }
+
+        fn prune(&mut self, live: &HashSet<u32>) {
+            self.paths.retain(|pid, _| live.contains(pid));
+        }
+    }
+
+    /// Đường dẫn đầy đủ (viết thường) của file exe của tiến trình pid. None nếu không mở được.
+    fn image_path(pid: u32) -> Option<String> {
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let p = Proc(h); // tự đóng handle khi ra khỏi hàm
+        let mut buf = vec![0u16; 4096];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(p.0, 0, buf.as_mut_ptr(), &mut len) };
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]).to_lowercase())
+    }
+
+    /// Đường dẫn của công cụ dòng lệnh / agent / Node: không bao giờ coi là bản desktop của app.
+    fn is_helper_path(path: &str) -> bool {
+        ["\\claude-code\\", "\\node_modules\\", "\\.local\\bin\\", "\\npm\\"]
+            .iter()
+            .any(|s| path.contains(s))
+    }
+
+    /// Các pid thuộc phần desktop của một tray app. Pid có đường dẫn đã học (từng hiện cửa sổ
+    /// hoặc đang foreground trong lần chạy này) mới được tính; pid khác đường dẫn (vd. CLI agent
+    /// cùng tên claude.exe) bị bỏ qua hoàn toàn. Chưa học được gì và không có cửa sổ nào hiện thì
+    /// dùng nhóm dự phòng: đường dẫn không phải công cụ và có từ 3 tiến trình trở lên.
+    /// Trả về rỗng = không làm gì với app này lượt này (an toàn).
+    /// `pids`: mọi tiến trình có tên exe của app; `vis`: pid có cửa sổ hiện; `fg`: pid foreground.
+    fn tray_working_pids(
+        ctx: &mut TrayCtx,
+        app: &str,
+        pids: &[u32],
+        vis: &HashSet<u32>,
+        fg: u32,
+    ) -> Vec<u32> {
+        let found: Vec<(u32, Option<String>)> =
+            pids.iter().map(|&pid| (pid, ctx.path_of(pid))).collect();
+        // Học: tiến trình đang hiện cửa sổ hoặc đang foreground thì đường dẫn của nó là bản desktop.
+        for (pid, path) in &found {
+            if let Some(path) = path {
+                if vis.contains(pid) || *pid == fg {
+                    ctx.learned.entry(app.to_string()).or_default().insert(path.clone());
+                }
+            }
+        }
+        if let Some(learned) = ctx.learned.get(app).filter(|s| !s.is_empty()) {
+            return found
+                .iter()
+                .filter(|(_, p)| p.as_ref().is_some_and(|p| learned.contains(p)))
+                .map(|(pid, _)| *pid)
+                .collect();
+        }
+        // Chưa học được đường dẫn nào: chỉ dùng nhóm dự phòng khi app không có cửa sổ nào hiện.
+        if found.iter().any(|(pid, _)| vis.contains(pid)) {
+            return Vec::new();
+        }
+        let mut shared: HashMap<&str, usize> = HashMap::new();
+        for (_, path) in &found {
+            if let Some(path) = path {
+                *shared.entry(path.as_str()).or_default() += 1;
+            }
+        }
+        found
+            .iter()
+            .filter(|(_, p)| {
+                p.as_deref().is_some_and(|p| {
+                    shared.get(p).copied().unwrap_or(0) >= 3 && !is_helper_path(p)
+                })
+            })
+            .map(|(pid, _)| *pid)
+            .collect()
+    }
+
+    /// Trả mọi tiến trình của các app về bình thường. false nếu không đọc được danh sách tiến trình.
+    fn restore_all(cfg: &Config) -> bool {
+        let Some(procs) = list_processes() else {
+            println!("Không đọc được danh sách tiến trình, chưa trả app về bình thường.");
+            return false;
+        };
+        restore_in(&procs, &cfg.apps);
+        restore_in(&procs, &cfg.game_apps);
+        restore_memory_priority_in(&procs, &cfg.tray_apps);
+        true
     }
 
     /// Trả các tiến trình có tên trong danh sách về bình thường hoàn toàn.
@@ -768,6 +911,27 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 }
             }
         }
+    }
+
+    /// Chỉ trả ưu tiên bộ nhớ về bình thường cho các tiến trình có tên trong danh sách.
+    fn restore_memory_priority_in(procs: &[(u32, String)], names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        for (pid, name) in procs {
+            if names.contains(name) {
+                if let Some(p) = open(*pid) {
+                    set_memory_priority(&p, false);
+                }
+            }
+        }
+    }
+
+    fn restore_memory_priority_names(names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        restore_memory_priority_in(&list_processes().unwrap_or_default(), names);
     }
 
     /// Tên game đang chạy (nếu có). Chỉ đọc danh sách tiến trình, không mở game.
@@ -799,10 +963,15 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         }
     }
 
-    /// Lượt "chạy một lần" lúc mở exe: hạ ưu tiên bộ nhớ + trim mọi app đang chạy nền,
-    /// in tổng RAM trước/sau. Trả về trạng thái ban đầu để vòng theo dõi không trim lặp lại.
-    fn startup_once(cfg: &Config) -> HashMap<String, AppState> {
+    /// Lượt "chạy một lần" lúc mở exe: hạ ưu tiên bộ nhớ + trim mọi app đang chạy nền
+    /// (và AI app đang đóng xuống khay), in tổng RAM trước/sau.
+    /// Trả về trạng thái ban đầu để vòng theo dõi không trim lặp lại.
+    fn startup_once(
+        cfg: &Config,
+        tray_ctx: &mut TrayCtx,
+    ) -> (HashMap<String, AppState>, HashMap<String, AppState>) {
         let mut states: HashMap<String, AppState> = HashMap::new();
+        let mut tray_states: HashMap<String, AppState> = HashMap::new();
         let procs = list_processes().unwrap_or_default();
         let fg = foreground_pid();
         let fg_name = procs.iter().find(|(pid, _)| *pid == fg).map(|(_, n)| n.clone());
@@ -812,7 +981,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         let audio = if cfg.audio { wait_audio(Duration::from_secs(3)) } else { Some(HashSet::new()) };
         let Some(audio) = audio else {
             println!("[Chạy 1 lần] Chưa đọc được trạng thái âm thanh, bỏ qua lượt này cho an toàn.\n");
-            return HashMap::new();
+            return (HashMap::new(), HashMap::new());
         };
         let in_call: HashSet<&str> = procs
             .iter()
@@ -843,8 +1012,51 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 st.known_pids.insert(*pid);
             }
         }
+        // AI app thu xuống khay: chỉ xử lý app đang không có cửa sổ hiện và không có âm thanh.
+        let mut tray_groups: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (pid, name) in &procs {
+            if let Some(app) = cfg.tray_apps.iter().find(|a| *a == name) {
+                tray_groups.entry(app.as_str()).or_default().push(*pid);
+            }
+        }
+        if !tray_groups.is_empty() {
+            let vis_pids = visible_window_pids();
+            for (app, all_pids) in &tray_groups {
+                // Học đường dẫn trước (kể cả app đang mở), rồi mới quyết định có bỏ qua không.
+                let working = tray_working_pids(tray_ctx, app, all_pids, &vis_pids, fg);
+                let has_win = all_pids.iter().any(|p| vis_pids.contains(p));
+                if has_win
+                    || working.is_empty()
+                    || fg_name.as_deref() == Some(*app)
+                    || in_call.contains(*app)
+                {
+                    continue; // đang mở, hoặc chưa xác định được phần desktop: bỏ qua
+                }
+                let mut app_after = 0u64;
+                for &pid in &working {
+                    let Some(p) = open(pid) else { continue };
+                    before += working_set(&p);
+                    set_memory_priority(&p, true);
+                    if cfg.trim {
+                        trim(&p);
+                    }
+                    let ws = working_set(&p);
+                    after += ws;
+                    app_after += ws;
+                    count += 1;
+                }
+                let st = tray_states.entry(app.to_string()).or_default();
+                st.background = Some(true);
+                st.closed_ticks = 3;
+                st.known_pids = working.iter().copied().collect();
+                if cfg.trim {
+                    st.last_trim = Some(Instant::now());
+                    st.after_trim_mb = mb(app_after);
+                }
+            }
+        }
         if count == 0 {
-            println!("[Chạy 1 lần] Chưa thấy Zalo/Discord chạy nền. Sẽ tự áp dụng khi chúng mở lên.\n");
+            println!("[Chạy 1 lần] Chưa thấy app nào chạy nền / thu xuống khay. Sẽ tự áp dụng khi cần.\n");
         } else if cfg.trim {
             println!(
                 "[Chạy 1 lần] Đã hạ ưu tiên bộ nhớ + trim RAM cho {} tiến trình: {} MB -> {} MB\n",
@@ -859,7 +1071,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 mb(before)
             );
         }
-        states
+        (states, tray_states)
     }
 
     /// Ngủ `secs` giây, chia nhỏ 200ms để phản hồi Ctrl+C hoặc sự kiện dừng nhanh. Trả về false nếu phải dừng.
@@ -1101,6 +1313,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
     fn ai_candidate_ok(name: &str, cfg: &Config) -> bool {
         !is_protected(name, &cfg.games)
             && !SYSTEM_DENY.contains(&name)
+            && !cfg.tray_apps.iter().any(|a| a == name)
             // Driver đồ họa / âm thanh: chạm vào dễ làm giật hình, mất tiếng.
             && !name.starts_with("nv")
             && !name.starts_with("amd")
@@ -1433,8 +1646,9 @@ DATA: {}",
         }
 
         if cfg.restore {
-            restore_all(&cfg);
-            println!("Đã trả Zalo/Discord về chế độ bình thường.");
+            if restore_all(&cfg) {
+                println!("Đã trả các app về chế độ bình thường.");
+            }
             return;
         }
 
@@ -1494,9 +1708,16 @@ DATA: {}",
 
         if cfg.once {
             println!(
-                "RamGuard - chế độ chạy một lần. Áp dụng cho: {}\n",
+                "RamGuard - chế độ chạy một lần. Áp dụng cho: {}",
                 cfg.apps.join(", ")
             );
+            if !cfg.tray_apps.is_empty() {
+                println!(
+                    "AI app thu xuống khay ({}): giảm RAM khi bấm X, không làm chậm.",
+                    cfg.tray_apps.join(", ")
+                );
+            }
+            println!();
         } else {
             let cap_note = if cfg.cap_mb > 0 {
                 format!(" (hoặc khi app nền vượt {} MB)", cfg.cap_mb)
@@ -1504,6 +1725,12 @@ DATA: {}",
                 String::new()
             };
             println!("RamGuard đang chạy. Theo dõi: {}", cfg.apps.join(", "));
+            if !cfg.tray_apps.is_empty() {
+                println!(
+                    "AI app thu xuống khay ({}): giảm RAM khi bấm X, không làm chậm.",
+                    cfg.tray_apps.join(", ")
+                );
+            }
             println!(
             "Kiểm tra mỗi {}s | Trim: {} | Efficiency mode: {} | Nhận biết gọi voice: {}\nNhấn Ctrl+C để thoát{}.\n",
             cfg.interval,
@@ -1541,13 +1768,16 @@ DATA: {}",
         }
 
         // Mở exe = tự động chạy luôn lượt "1 lần" (thay cho RamGuard-1-lan.bat), rồi theo dõi tiếp.
-        let mut states: HashMap<String, AppState> = if cfg.once {
-            HashMap::new()
-        } else {
-            let s = startup_once(&cfg);
-            trim_self();
-            s
-        };
+        // Đường dẫn exe đã học của các tray app (phân biệt Claude desktop với CLI cùng tên).
+        let mut tray_ctx = TrayCtx::default();
+        let (mut states, mut tray_states): (HashMap<String, AppState>, HashMap<String, AppState>) =
+            if cfg.once {
+                (HashMap::new(), HashMap::new())
+            } else {
+                let s = startup_once(&cfg, &mut tray_ctx);
+                trim_self();
+                s
+            };
         let mut last_self_trim = Instant::now();
         let mut gaming = false;
 
@@ -1775,11 +2005,190 @@ DATA: {}",
                 st.known_pids = pid_set;
             }
 
-            if cfg.once {
-                if groups.is_empty() {
-                    println!("Không thấy Zalo hay Discord đang mở. Hãy mở chúng lên rồi chạy lại.");
+            // AI app thu xuống khay: chỉ hạ ưu tiên bộ nhớ + trim khi không còn cửa sổ nào hiện,
+            // không bật EcoQoS và không hạ CPU để các agent chạy nền vẫn giữ nguyên tốc độ.
+            let mut tray_groups: HashMap<&str, Vec<u32>> = HashMap::new();
+            if !cfg.tray_apps.is_empty() {
+                for (pid, name) in &procs {
+                    if let Some(app) = cfg.tray_apps.iter().find(|a| *a == name) {
+                        tray_groups.entry(app.as_str()).or_default().push(*pid);
+                    }
+                }
+            }
+            tray_states.retain(|k, _| tray_groups.contains_key(k.as_str()));
+            // Bộ nhớ đệm đường dẫn chỉ giữ các pid còn sống của tray app.
+            let live: HashSet<u32> = tray_groups.values().flatten().copied().collect();
+            tray_ctx.prune(&live);
+            let vis_pids: HashSet<u32> = if tray_groups.is_empty() {
+                HashSet::new()
+            } else {
+                visible_window_pids()
+            };
+            let mut tray_acted = false;
+
+            for (app, all_pids) in &tray_groups {
+                // Chỉ xử lý phần desktop của app (đường dẫn exe đã học); tiến trình khác tên/đường dẫn bỏ qua.
+                let has_win = all_pids.iter().any(|p| vis_pids.contains(p));
+                let working = tray_working_pids(&mut tray_ctx, app, all_pids, &vis_pids, fg);
+                if working.is_empty() {
+                    continue; // chưa xác định được phần desktop: không làm gì (an toàn)
+                }
+                let pids = &working;
+                let st = tray_states.entry(app.to_string()).or_default();
+                let has_audio = match &audio {
+                    Some(a) => pids.iter().any(|p| a.contains(p)),
+                    None => true,
+                };
+                if has_audio {
+                    st.audio_hold = 2;
                 } else {
-                    println!("\nXong. Zalo/Discord được ưu tiên bộ nhớ thấp cho tới khi bạn tắt và mở lại app.");
+                    st.audio_hold = st.audio_hold.saturating_sub(1);
+                }
+                let in_call = has_audio || st.audio_hold > 0;
+                let is_fg = fg_name.as_deref() == Some(*app);
+                let looks_closed = !has_win && !is_fg && !in_call;
+
+                if cfg.once {
+                    if !looks_closed {
+                        continue;
+                    }
+                    let handles: Vec<Proc> = pids.iter().filter_map(|&pid| open(pid)).collect();
+                    let before: u64 = handles.iter().map(working_set).sum();
+                    for h in &handles {
+                        set_memory_priority(h, true);
+                    }
+                    if cfg.trim {
+                        for h in &handles {
+                            trim(h);
+                        }
+                        let after: u64 = handles.iter().map(working_set).sum();
+                        println!(
+                            "[{}] {:<18} đã đóng xuống khay -> giảm RAM: {} MB -> {} MB",
+                            now(),
+                            app,
+                            mb(before),
+                            mb(after)
+                        );
+                    } else {
+                        println!(
+                            "[{}] {:<18} đã đóng xuống khay -> hạ ưu tiên bộ nhớ ({} MB)",
+                            now(),
+                            app,
+                            mb(before)
+                        );
+                    }
+                    tray_acted = true;
+                    continue;
+                }
+
+                if looks_closed {
+                    st.closed_ticks = st.closed_ticks.saturating_add(1);
+                } else {
+                    st.closed_ticks = 0;
+                }
+                let is_closed = st.closed_ticks >= 3;
+                let pid_set: HashSet<u32> = pids.iter().copied().collect();
+
+                if is_closed {
+                    if st.background != Some(true) {
+                        // Đóng lại chưa tới 60 giây sau lần trim trước (app mở lên rồi đóng ngay):
+                        // chỉ hạ ưu tiên bộ nhớ, không trim lại để tránh giật.
+                        let flapping = st.last_trim.is_some_and(|t| t.elapsed().as_secs() < 60);
+                        let handles: Vec<Proc> = pids.iter().filter_map(|&pid| open(pid)).collect();
+                        let before: u64 = handles.iter().map(working_set).sum();
+                        for h in &handles {
+                            set_memory_priority(h, true);
+                        }
+                        if cfg.trim && flapping {
+                            // Đóng lại quá sớm: giữ ưu tiên bộ nhớ thấp, không trim, không báo.
+                        } else if cfg.trim {
+                            for h in &handles {
+                                trim(h);
+                            }
+                            st.last_trim = Some(Instant::now());
+                            let after: u64 = handles.iter().map(working_set).sum();
+                            st.after_trim_mb = mb(after);
+                            println!(
+                                "[{}] {:<18} đã đóng xuống khay -> giảm RAM: {} MB -> {} MB",
+                                now(),
+                                app,
+                                mb(before),
+                                mb(after)
+                            );
+                        } else {
+                            println!(
+                                "[{}] {:<18} đã đóng xuống khay -> hạ ưu tiên bộ nhớ ({} MB)",
+                                now(),
+                                app,
+                                mb(before)
+                            );
+                        }
+                        st.background = Some(true);
+                        st.known_pids = pid_set;
+                    } else {
+                        let mut over_cap = false;
+                        if cfg.trim
+                            && cfg.cap_mb > 0
+                            && st.last_cap_check.map_or(true, |t| t.elapsed().as_secs() >= 15)
+                            && st.last_trim.map_or(true, |t| t.elapsed().as_secs() >= 60)
+                        {
+                            st.last_cap_check = Some(Instant::now());
+                            let ws: u64 = pids.iter().map(|&pid| query_working_set(pid)).sum();
+                            let grow = (cfg.cap_mb / 4).max(64);
+                            if mb(ws) > cfg.cap_mb && mb(ws) > st.after_trim_mb + grow {
+                                over_cap = true;
+                            }
+                        }
+                        if over_cap {
+                            let handles: Vec<Proc> =
+                                pids.iter().filter_map(|&pid| open(pid)).collect();
+                            let before: u64 = handles.iter().map(working_set).sum();
+                            for h in &handles {
+                                set_memory_priority(h, true);
+                                trim(h);
+                            }
+                            st.last_trim = Some(Instant::now());
+                            let after: u64 = handles.iter().map(working_set).sum();
+                            st.after_trim_mb = mb(after);
+                            println!(
+                                "[{}] {:<18} vượt {} MB -> trim: {} MB -> {} MB",
+                                now(),
+                                app,
+                                cfg.cap_mb,
+                                mb(before),
+                                mb(after)
+                            );
+                            st.known_pids = pid_set;
+                        } else {
+                            for &pid in pids {
+                                if !st.known_pids.contains(&pid) {
+                                    if let Some(h) = open(pid) {
+                                        set_memory_priority(&h, true);
+                                    }
+                                }
+                            }
+                            st.known_pids = pid_set;
+                        }
+                    }
+                } else if st.background == Some(true) {
+                    let handles: Vec<Proc> = pids.iter().filter_map(|&pid| open(pid)).collect();
+                    for h in &handles {
+                        set_memory_priority(h, false);
+                    }
+                    println!("[{}] {:<18} mở lại -> bình thường", now(), app);
+                    st.background = Some(false);
+                    // Giữ last_trim: nếu app đóng lại sớm (trong 60 giây) thì không trim lại.
+                    st.known_pids = pid_set;
+                } else {
+                    st.background = Some(false);
+                }
+            }
+
+            if cfg.once {
+                if groups.is_empty() && !tray_acted {
+                    println!("Không thấy Zalo/Discord đang chạy nền hay AI app đóng xuống khay.");
+                } else {
+                    println!("\nXong. Các app đã xử lý được ưu tiên bộ nhớ thấp cho tới khi bạn mở lại.");
                 }
                 println!("Cửa sổ tự đóng sau 5 giây...");
                 unsafe {
@@ -1803,8 +2212,9 @@ DATA: {}",
 
         if !cfg.once {
             if cfg.full_restore {
-                restore_all(&cfg);
-                println!("\nĐã khôi phục Zalo/Discord về bình thường. Tạm biệt!");
+                if restore_all(&cfg) {
+                    println!("\nĐã khôi phục các app về bình thường. Tạm biệt!");
+                }
             } else {
                 leave_once_state(&cfg, &states);
                 if !cfg.ai_added.is_empty() {
@@ -1812,6 +2222,9 @@ DATA: {}",
                 }
                 if gaming {
                     restore_names(&cfg.game_apps); // launcher nền chỉ bị siết khi chơi game
+                }
+                if !cfg.tray_apps.is_empty() {
+                    restore_memory_priority_names(&cfg.tray_apps);
                 }
                 println!("\nĐã tắt Efficiency mode. Zalo/Discord vẫn giữ ưu tiên bộ nhớ thấp (như chạy 1 lần). Tạm biệt!");
             }
