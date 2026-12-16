@@ -1,19 +1,31 @@
-//! RamGuard: giảm RAM/CPU cho Zalo và Discord khi chúng chạy nền.
+//! RamGuard: ứng dụng khay hệ thống kèm bảng điều khiển (một file .exe duy nhất) giúp giảm
+//! RAM/CPU cho Zalo, Discord, các AI app thu xuống khay và launcher nền khi chơi game.
 //!
-//! Chương trình KHÔNG kết nối mạng, KHÔNG ghi file, KHÔNG cần quyền Admin.
-//! Nó chỉ gọi các API có sẵn của Windows lên tiến trình của chính người dùng:
+//! Mở trực tiếp `ramguard.exe` để chạy dưới khay hệ thống kèm cửa sổ theo dõi (hoặc chạy qua dòng
+//! lệnh như `--once`, `--restore`, `--help`). Chương trình KHÔNG kết nối mạng (trừ khi bật AI qua
+//! Antigravity CLI cục bộ), KHÔNG cần quyền Admin, chỉ gọi các API sẵn có của Windows lên tiến
+//! trình của chính người dùng:
 //!   - SetProcessInformation(ProcessMemoryPriority)  : ưu tiên bộ nhớ thấp khi chạy nền
 //!   - SetProcessInformation(ProcessPowerThrottling) : Efficiency mode (EcoQoS)
-//!   - SetPriorityClass                              : ưu tiên CPU thấp hơn khi chạy nền
+//!   - SetPriorityClass                              : ưu tiên CPU thấp hơn khi chơi game
 //!   - SetProcessWorkingSetSizeEx(-1, -1)            : trim RAM (đẩy trang nhớ ít dùng ra)
-//! Lúc mở exe, RamGuard chạy ngay một lượt "chạy 1 lần" rồi theo dõi liên tục.
-//! Khi cửa sổ app được mở lên, app được trả về bình thường. Khi thoát RamGuard, Efficiency
-//! mode và ưu tiên CPU được trả về bình thường; app chạy nền vẫn giữ ưu tiên bộ nhớ thấp
-//! (trừ khi dùng --full-restore).
+//! Lúc mở, RamGuard chạy ngay một lượt giảm RAM đầu tiên rồi theo dõi liên tục dưới khay. Khi mở
+//! app lên dùng hoặc đang gọi voice, app được trả về bình thường ngay. Khi chọn Thoát trên giao
+//! diện khay, mọi app được trả về bình thường hoàn toàn.
+
+#![windows_subsystem = "windows"]
+
+#[cfg(windows)]
+mod shared;
+#[cfg(windows)]
+mod ui;
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("RamGuard chi chay tren Windows.");
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"RamGuard chi chay tren Windows.\n",
+    );
 }
 
 #[cfg(windows)]
@@ -35,7 +47,9 @@ mod win {
         CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE,
         LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
     };
-    use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, SetConsoleOutputCP};
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, SetConsoleCtrlHandler, SetConsoleOutputCP, ATTACH_PARENT_PROCESS,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -47,21 +61,22 @@ mod win {
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcess, OpenEventW, OpenProcess,
+        CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcess,
         ProcessMemoryPriority, ProcessPowerThrottling, QueryFullProcessImageNameW, ResetEvent,
-        SetEvent, SetPriorityClass,
-        SetProcessInformation, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB,
-        DETACHED_PROCESS, EVENT_MODIFY_STATE, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
-        MEMORY_PRIORITY_NORMAL, NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION,
+        SetEvent, SetPriorityClass, SetProcessInformation, WaitForSingleObject,
+        BELOW_NORMAL_PRIORITY_CLASS, EVENT_MODIFY_STATE, MEMORY_PRIORITY_INFORMATION,
+        MEMORY_PRIORITY_LOW, MEMORY_PRIORITY_NORMAL, NORMAL_PRIORITY_CLASS,
         PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-        PROCESS_SET_QUOTA, STARTUPINFOW,
+        PROCESS_SET_QUOTA,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GetForegroundWindow,
         GetMessageW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
         RegisterClassW, MSG, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
     };
+
+    use crate::shared::{self, AppRow, Snapshot, CONSOLE, DONE, PAUSED, STOP, TOGGLES_GEN};
 
     /// Giữ một mutex có tên suốt thời gian chạy. Trả về None nếu đã có bản RamGuard khác chạy.
     /// Handle trả về được giữ tới khi thoát (Windows tự giải phóng), hoặc đóng sớm bằng CloseHandle.
@@ -80,27 +95,39 @@ mod win {
         }
     }
 
-    /// Phần trăm RAM vật lý đang dùng (0-100). Trả về 0 nếu không đọc được.
-    fn memory_load() -> u32 {
+    /// Thông tin RAM vật lý: (% đang dùng, MB đang dùng, tổng MB).
+    fn memory_stats() -> (u32, u64, u64) {
         unsafe {
             let mut m: MEMORYSTATUSEX = zeroed();
             m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
             if GlobalMemoryStatusEx(&mut m) != 0 {
-                m.dwMemoryLoad
+                let total = m.ullTotalPhys;
+                let used = total.saturating_sub(m.ullAvailPhys);
+                (m.dwMemoryLoad, mb(used), mb(total))
             } else {
-                0 // đọc lỗi: coi như máy còn dư RAM, không trim (an toàn hơn trim nhầm)
+                // đọc lỗi: coi như máy còn dư RAM, không trim (an toàn hơn trim nhầm)
+                (0, 0, 0)
             }
         }
     }
 
+    /// Phần trăm RAM vật lý đang dùng (0-100). Trả về 0 nếu không đọc được.
+    fn memory_load() -> u32 {
+        memory_stats().0
+    }
+
     /// Kết quả mới nhất của luồng đọc âm thanh: (PID đang có âm thanh, lúc đọc xong).
     static AUDIO: Mutex<Option<(HashSet<u32>, Instant)>> = Mutex::new(None);
+    static AUDIO_STARTED: AtomicBool = AtomicBool::new(false);
     /// Quá thời gian này mà luồng âm thanh chưa báo lại thì coi như "không rõ".
     const AUDIO_STALE: Duration = Duration::from_secs(10);
 
-    /// Chạy việc đọc âm thanh trên một luồng riêng. Nếu dịch vụ âm thanh của Windows bị treo
-    /// (hay gặp khi máy quá tải) thì chỉ luồng này đứng, vòng theo dõi chính vẫn chạy.
+    /// Chạy việc đọc âm thanh trên một luồng riêng (chỉ khởi động một lần). Nếu dịch vụ âm thanh
+    /// của Windows bị treo (hay gặp khi máy quá tải) thì chỉ luồng này đứng, vòng theo dõi chính vẫn chạy.
     fn start_audio_worker() {
+        if AUDIO_STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
         std::thread::spawn(|| loop {
             if let Some(pids) = audio_pids() {
                 if let Ok(mut g) = AUDIO.lock() {
@@ -208,9 +235,8 @@ mod win {
 
     const STOP_EVENT_NAME: &str = "Local\\RamGuard.Stop\0";
 
-    static STOP: AtomicBool = AtomicBool::new(false);
-    static DONE: AtomicBool = AtomicBool::new(false);
     static STOP_EVENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static SAVED_CONSOLE_MODE: Mutex<Option<u32>> = Mutex::new(None);
 
     fn signal_stop() {
         STOP.store(true, Ordering::SeqCst);
@@ -222,13 +248,18 @@ mod win {
         }
     }
 
-    fn wait_done() {
-        for _ in 0..40 {
+    fn wait_done_for(max: Duration) {
+        let deadline = Instant::now() + max;
+        while Instant::now() < deadline {
             if DONE.load(Ordering::SeqCst) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+    }
+
+    fn wait_done() {
+        wait_done_for(Duration::from_secs(4));
     }
 
     /// Ctrl+C, nút X, đăng xuất hay tắt máy: báo vòng lặp dừng, rồi chờ (tối đa ~4s)
@@ -349,10 +380,6 @@ mod win {
         agy: Option<String>,
         /// App do AI thêm trong phiên này: trả về bình thường hoàn toàn khi thoát.
         ai_added: Vec<String>,
-        /// Chạy ẩn không cửa sổ console (--an).
-        hidden: bool,
-        /// Cờ nội bộ đánh dấu tiến trình con đã tách khỏi console (--an-child).
-        hidden_child: bool,
     }
 
     /// Tiến trình game, launcher và anti-cheat: RamGuard KHÔNG BAO GIỜ mở handle hay chỉnh
@@ -402,9 +429,19 @@ mod win {
             || name.contains("vanguard")
     }
 
+    fn cli_eprintln(msg: impl AsRef<str>) {
+        if CONSOLE.load(Ordering::Relaxed) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{}", msg.as_ref());
+        }
+    }
+
     fn usage() -> ! {
-        println!(
-            "RamGuard - giảm RAM/CPU cho Zalo, Discord khi chạy nền
+        if CONSOLE.load(Ordering::Relaxed) {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stdout(),
+                "RamGuard - giảm RAM/CPU cho Zalo, Discord khi chạy nền
 
 Cách dùng: ramguard.exe [tùy chọn]
   --apps a.exe,b.exe   Danh sách app (mặc định: Zalo.exe,Discord.exe,DiscordPTB.exe,DiscordCanary.exe)
@@ -435,21 +472,36 @@ Cách dùng: ramguard.exe [tùy chọn]
                        Chế độ chơi game: khi game đang chạy, trim app nền ngay (bỏ qua
                        ngưỡng RAM) và siết thêm --game-apps. Game, launcher và anti-cheat
                        KHÔNG bao giờ bị chạm tới.
-  --an                 Chạy ẩn không cửa sổ (tiết kiệm RAM của cửa sổ console).
-                       Mở lại ramguard.exe để tắt bản đang chạy ẩn
+  --an, --autostart    Chạy ẩn dưới khay hệ thống (mở lại ramguard.exe để hiện bảng điều khiển)
   --once               Chỉ áp dụng một lần cho app đang chạy nền rồi thoát
   --full-restore       Khi thoát, trả app về bình thường hoàn toàn
-                       (mặc định: giữ ưu tiên bộ nhớ thấp như sau khi chạy --once)
+                       (mặc định ở console: giữ ưu tiên bộ nhớ thấp như sau khi chạy --once)
   --restore            Trả mọi app về bình thường rồi thoát
   -h, --help           Hiện trợ giúp
 
-Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo dõi liên tục."
-        );
+Mở ramguard.exe (không tham số) = chạy dưới khay hệ thống kèm bảng theo dõi."
+            );
+        }
         std::process::exit(0)
     }
 
-    fn parse_args() -> Config {
-        let mut c = Config {
+    fn default_tray_apps() -> Vec<String> {
+        vec![
+            "claude.exe".into(),
+            "gemini.exe".into(),
+            "antigravity.exe".into(),
+        ]
+    }
+
+    fn default_tray_apps_for(cfg: &Config) -> Vec<String> {
+        default_tray_apps()
+            .into_iter()
+            .filter(|a| !cfg.apps.contains(a) && !is_protected(a, &cfg.games))
+            .collect()
+    }
+
+    fn default_config() -> Config {
+        Config {
             apps: [
                 "zalo.exe",
                 "discord.exe",
@@ -476,19 +528,17 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 "epicwebhelper.exe".into(),
             ],
             game_mode: true,
-            tray_apps: vec![
-                "claude.exe".into(),
-                "gemini.exe".into(),
-                "antigravity.exe".into(),
-            ],
+            tray_apps: default_tray_apps(),
             ai: false,
             ai_every: 1800,
             ai_model: "gemini-4-carbon-low".into(),
             agy: None,
             ai_added: Vec::new(),
-            hidden: false,
-            hidden_child: false,
-        };
+        }
+    }
+
+    fn parse_args() -> Config {
+        let mut c = default_config();
         let list = |v: Option<String>| -> Vec<String> {
             v.unwrap_or_default()
                 .split(',')
@@ -501,7 +551,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
             match v.and_then(|s| s.parse::<u64>().ok()) {
                 Some(n) if n >= min => n,
                 _ => {
-                    eprintln!("Giá trị không hợp lệ cho {name}");
+                    cli_eprintln(format!("Giá trị không hợp lệ cho {name}"));
                     std::process::exit(2)
                 }
             }
@@ -516,7 +566,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                         .filter(|s| !s.is_empty())
                         .collect();
                     if c.apps.is_empty() {
-                        eprintln!("--apps cần ít nhất một tên exe");
+                        cli_eprintln("--apps cần ít nhất một tên exe");
                         std::process::exit(2)
                     }
                 }
@@ -528,16 +578,12 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 "--once" => c.once = true,
                 "--restore" => c.restore = true,
                 "--full-restore" => c.full_restore = true,
-                "--an" => c.hidden = true,
-                "--an-child" => {
-                    c.hidden = true;
-                    c.hidden_child = true;
-                }
+                "--an" | "--an-child" | "--autostart" => {}
                 "--trim-above" => {
                     c.trim_above = match args.next().and_then(|s| s.parse::<u32>().ok()) {
                         Some(n) if n <= 100 => n,
                         _ => {
-                            eprintln!("Giá trị không hợp lệ cho --trim-above (0-100)");
+                            cli_eprintln("Giá trị không hợp lệ cho --trim-above (0-100)");
                             std::process::exit(2)
                         }
                     }
@@ -552,7 +598,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 "--ai-model" | "--agy" => {
                     let v = args.next().unwrap_or_default();
                     if v.trim().is_empty() {
-                        eprintln!("{a} cần một giá trị");
+                        cli_eprintln(format!("{a} cần một giá trị"));
                         std::process::exit(2)
                     }
                     if a == "--ai-model" {
@@ -563,14 +609,10 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 }
                 "-h" | "--help" => usage(),
                 other => {
-                    eprintln!("Tùy chọn không rõ: {other} (dùng --help)");
+                    cli_eprintln(format!("Tùy chọn không rõ: {other} (dùng --help)"));
                     std::process::exit(2)
                 }
             }
-        }
-        if c.once || c.restore {
-            c.hidden = false;
-            c.hidden_child = false;
         }
         // Lớp bảo vệ cuối: bỏ mọi tiến trình game / launcher / anti-cheat khỏi danh sách sẽ chỉnh.
         let games = c.games.clone();
@@ -578,13 +620,15 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
             v.retain(|a| {
                 let bad = is_protected(a, &games);
                 if bad {
-                    eprintln!("Bỏ qua {a}: là game, launcher hoặc anti-cheat, RamGuard không chạm vào.");
+                    cli_eprintln(format!(
+                        "Bỏ qua {a}: là game, launcher hoặc anti-cheat, RamGuard không chạm vào."
+                    ));
                 }
                 !bad
             });
         }
         if c.apps.is_empty() {
-            eprintln!("Không còn app nào để theo dõi.");
+            cli_eprintln("Không còn app nào để theo dõi.");
             std::process::exit(2)
         }
         // App đã có trong --apps thì do vòng chính lo, không xử lý thêm như app chơi game hay app khay.
@@ -769,10 +813,14 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         b / (1024 * 1024)
     }
 
-    fn now() -> String {
-        // Thời gian tính từ lúc chạy, đủ để đọc log mà không cần thêm thư viện.
+    fn uptime_secs() -> u64 {
+        // Thời gian tính từ lúc mở chương trình.
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let s = START.get_or_init(Instant::now).elapsed().as_secs();
+        START.get_or_init(Instant::now).elapsed().as_secs()
+    }
+
+    fn now() -> String {
+        let s = uptime_secs();
         format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     }
 
@@ -888,12 +936,12 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
     /// Trả mọi tiến trình của các app về bình thường. false nếu không đọc được danh sách tiến trình.
     fn restore_all(cfg: &Config) -> bool {
         let Some(procs) = list_processes() else {
-            println!("Không đọc được danh sách tiến trình, chưa trả app về bình thường.");
+            shared::log("Không đọc được danh sách tiến trình, chưa trả app về bình thường.");
             return false;
         };
         restore_in(&procs, &cfg.apps);
         restore_in(&procs, &cfg.game_apps);
-        restore_memory_priority_in(&procs, &cfg.tray_apps);
+        restore_in(&procs, &cfg.tray_apps);
         true
     }
 
@@ -964,12 +1012,12 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
     }
 
     /// Lượt "chạy một lần" lúc mở exe: hạ ưu tiên bộ nhớ + trim mọi app đang chạy nền
-    /// (và AI app đang đóng xuống khay), in tổng RAM trước/sau.
-    /// Trả về trạng thái ban đầu để vòng theo dõi không trim lặp lại.
+    /// (và AI app đang đóng xuống khay), ghi log tổng RAM trước/sau.
+    /// Trả về (trạng thái app, trạng thái tray app, MB đã giải phóng, số lần trim).
     fn startup_once(
         cfg: &Config,
         tray_ctx: &mut TrayCtx,
-    ) -> (HashMap<String, AppState>, HashMap<String, AppState>) {
+    ) -> (HashMap<String, AppState>, HashMap<String, AppState>, u64, u64) {
         let mut states: HashMap<String, AppState> = HashMap::new();
         let mut tray_states: HashMap<String, AppState> = HashMap::new();
         let procs = list_processes().unwrap_or_default();
@@ -980,8 +1028,8 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         // không hạ ưu tiên app nào ở lượt này.
         let audio = if cfg.audio { wait_audio(Duration::from_secs(3)) } else { Some(HashSet::new()) };
         let Some(audio) = audio else {
-            println!("[Chạy 1 lần] Chưa đọc được trạng thái âm thanh, bỏ qua lượt này cho an toàn.\n");
-            return (HashMap::new(), HashMap::new());
+            shared::log("[Chạy 1 lần] Chưa đọc được trạng thái âm thanh, bỏ qua lượt này cho an toàn.\n");
+            return (HashMap::new(), HashMap::new(), 0, 0);
         };
         let in_call: HashSet<&str> = procs
             .iter()
@@ -989,6 +1037,7 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
             .map(|(_, n)| n.as_str())
             .collect();
         let (mut before, mut after, mut count) = (0u64, 0u64, 0usize);
+        let mut app_after_sums: HashMap<String, u64> = HashMap::new();
         for (pid, name) in &procs {
             let Some(app) = cfg.apps.iter().find(|a| *a == name) else { continue };
             if fg_name.as_deref() == Some(app.as_str()) || in_call.contains(app.as_str()) {
@@ -1000,7 +1049,9 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
             if cfg.trim {
                 trim(&p);
             }
-            after += working_set(&p);
+            let ws = working_set(&p);
+            after += ws;
+            *app_after_sums.entry(app.clone()).or_default() += ws;
             count += 1;
             let st = states.entry(app.clone()).or_default();
             if cfg.trim {
@@ -1010,6 +1061,13 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 // Không có Efficiency mode thì lượt này đã đủ: vòng theo dõi khỏi áp dụng lại.
                 st.background = Some(true);
                 st.known_pids.insert(*pid);
+            }
+        }
+        if cfg.trim {
+            for (app, sum_ws) in app_after_sums {
+                if let Some(st) = states.get_mut(&app) {
+                    st.after_trim_mb = mb(sum_ws);
+                }
             }
         }
         // AI app thu xuống khay: chỉ xử lý app đang không có cửa sổ hiện và không có âm thanh.
@@ -1055,30 +1113,40 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 }
             }
         }
-        if count == 0 {
-            println!("[Chạy 1 lần] Chưa thấy app nào chạy nền / thu xuống khay. Sẽ tự áp dụng khi cần.\n");
+        let (freed_mb, trims) = if count == 0 {
+            shared::log("[Chạy 1 lần] Chưa thấy app nào chạy nền / thu xuống khay. Sẽ tự áp dụng khi cần.\n");
+            (0, 0)
         } else if cfg.trim {
-            println!(
+            let b_mb = mb(before);
+            let a_mb = mb(after);
+            shared::log(format!(
                 "[Chạy 1 lần] Đã hạ ưu tiên bộ nhớ + trim RAM cho {} tiến trình: {} MB -> {} MB\n",
-                count,
-                mb(before),
-                mb(after)
-            );
+                count, b_mb, a_mb
+            ));
+            let trimmed_apps = (states.len() + tray_states.len()).max(1) as u64;
+            (b_mb.saturating_sub(a_mb), trimmed_apps)
         } else {
-            println!(
+            shared::log(format!(
                 "[Chạy 1 lần] Đã hạ ưu tiên bộ nhớ cho {} tiến trình ({} MB)\n",
                 count,
                 mb(before)
-            );
-        }
-        (states, tray_states)
+            ));
+            (0, 0)
+        };
+        (states, tray_states, freed_mb, trims)
     }
 
-    /// Ngủ `secs` giây, chia nhỏ 200ms để phản hồi Ctrl+C hoặc sự kiện dừng nhanh. Trả về false nếu phải dừng.
-    fn wait_or_stop(secs: u64) -> bool {
+    /// Ngủ `secs` giây, chia nhỏ 200ms để phản hồi nhanh khi dừng, tạm dừng hoặc đổi cài đặt.
+    /// Trả về false nếu phải dừng vòng lặp theo dõi.
+    fn wait_tick(secs: u64, seen_toggles_gen: u64, seen_paused: bool) -> bool {
         let until = Instant::now() + Duration::from_secs(secs);
         let ev = STOP_EVENT.load(Ordering::SeqCst);
         while Instant::now() < until && !STOP.load(Ordering::SeqCst) {
+            if TOGGLES_GEN.load(Ordering::SeqCst) != seen_toggles_gen
+                || PAUSED.load(Ordering::SeqCst) != seen_paused
+            {
+                break;
+            }
             if !ev.is_null() {
                 if unsafe { WaitForSingleObject(ev, 200) } == WAIT_OBJECT_0 {
                     STOP.store(true, Ordering::SeqCst);
@@ -1126,107 +1194,35 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
         }
     }
 
-    /// Bọc một tham số dòng lệnh trong dấu ngoặc kép và escape các dấu `"` bên trong
-    /// (cùng các dấu `\` đứng ngay trước `"`) theo quy tắc dòng lệnh của Windows.
-    fn append_quoted_wide(cmd: &mut Vec<u16>, arg: &std::ffi::OsStr) {
-        use std::os::windows::ffi::OsStrExt;
-        const QUOTE: u16 = b'"' as u16;
-        const BSLASH: u16 = b'\\' as u16;
-        cmd.push(QUOTE);
-        let mut bs = 0usize;
-        for u in arg.encode_wide() {
-            if u == BSLASH {
-                bs += 1;
-            } else if u == QUOTE {
-                cmd.extend(std::iter::repeat(BSLASH).take(bs * 2 + 1));
-                cmd.push(QUOTE);
-                bs = 0;
-            } else {
-                cmd.extend(std::iter::repeat(BSLASH).take(bs));
-                bs = 0;
-                cmd.push(u);
-            }
-        }
-        cmd.extend(std::iter::repeat(BSLASH).take(bs * 2));
-        cmd.push(QUOTE);
-    }
-
-    /// Mở lại chính ramguard.exe với cùng tham số kèm `--an-child`, tách khỏi console để không tốn RAM cho conhost.
-    fn relaunch_hidden() -> Result<(), String> {
-        use std::os::windows::ffi::OsStrExt;
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("không lấy được đường dẫn ramguard.exe: {e}"))?;
-        let exe_w: Vec<u16> = exe
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut cmd_w: Vec<u16> = Vec::new();
-        append_quoted_wide(&mut cmd_w, exe.as_os_str());
-        for arg in std::env::args_os().skip(1) {
-            cmd_w.push(b' ' as u16);
-            append_quoted_wide(&mut cmd_w, &arg);
-        }
-        cmd_w.push(b' ' as u16);
-        append_quoted_wide(&mut cmd_w, std::ffi::OsStr::new("--an-child"));
-        cmd_w.push(0);
-
-        unsafe {
-            let mut si: STARTUPINFOW = zeroed();
-            si.cb = size_of::<STARTUPINFOW>() as u32;
-            let mut pi: PROCESS_INFORMATION = zeroed();
-            // Tách khỏi job của cửa sổ đã mở nó (một số terminal tắt cả cây tiến trình khi đóng),
-            // nếu Windows không cho thì chạy không tách.
-            let mut cmd_retry = cmd_w.clone();
-            let mut ok = CreateProcessW(
-                exe_w.as_ptr(),
-                cmd_w.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB,
-                std::ptr::null(),
-                std::ptr::null(),
-                &si,
-                &mut pi,
-            );
-            if ok == 0 {
-                ok = CreateProcessW(
-                    exe_w.as_ptr(),
-                    cmd_retry.as_mut_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                    DETACHED_PROCESS,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    &si,
-                    &mut pi,
-                );
-            }
-            if ok == 0 {
-                return Err(format!("CreateProcessW lỗi {}", GetLastError()));
-            }
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        }
-        Ok(())
+    fn restore_saved_console_mode() {
+        let saved = SAVED_CONSOLE_MODE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        restore_console_mode(saved);
     }
 
     fn stdin_available() -> bool {
-        use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+        if !CONSOLE.load(Ordering::Relaxed) {
+            return false;
+        }
         unsafe {
             let h = GetStdHandle(STD_INPUT_HANDLE);
-            !h.is_null() && h != INVALID_HANDLE_VALUE
+            let mut mode = 0;
+            !h.is_null() && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mut mode) != 0
         }
     }
 
-    /// Đã có bản RamGuard khác đang chạy: nếu có stdin và mở được sự kiện dừng, cho phép người dùng tắt nó.
+    /// Đã có bản RamGuard khác đang chạy (chế độ dòng lệnh): nếu có stdin và mở được sự kiện dừng, cho phép người dùng tắt nó.
     fn handle_already_running() -> ! {
         use std::io::Write;
         if stdin_available() {
             if let Some(ev) = open_stop_event() {
-                print!("RamGuard đang chạy (có thể đang chạy ẩn). Nhấn Y rồi Enter để tắt nó, hoặc Enter để giữ nguyên: ");
+                let _ = write!(
+                    std::io::stdout(),
+                    "RamGuard đang chạy (có thể đang chạy ẩn). Nhấn Y rồi Enter để tắt nó, hoặc Enter để giữ nguyên: "
+                );
                 let _ = std::io::stdout().flush();
                 let mut line = String::new();
                 match std::io::stdin().read_line(&mut line) {
@@ -1254,11 +1250,11 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                             sleep(Duration::from_millis(200));
                         }
                         if released {
-                            println!("Đã tắt RamGuard và trả Zalo/Discord về bình thường.");
+                            shared::log("Đã tắt RamGuard và trả Zalo/Discord về bình thường.");
                             sleep(Duration::from_secs(3));
                             std::process::exit(0);
                         } else {
-                            println!("Đã gửi lệnh tắt nhưng bản đang chạy chưa thoát kịp sau 8 giây.");
+                            shared::log("Đã gửi lệnh tắt nhưng bản đang chạy chưa thoát kịp sau 8 giây.");
                             sleep(Duration::from_secs(3));
                             std::process::exit(1);
                         }
@@ -1272,8 +1268,10 @@ Mở ramguard.exe (không tham số) = chạy một lần ngay lúc mở + theo 
                 }
             }
         }
-        println!("RamGuard đã đang chạy ở một cửa sổ khác. Cửa sổ này tự đóng sau 5 giây...");
-        sleep(Duration::from_secs(5));
+        shared::log("RamGuard đã đang chạy ở một cửa sổ khác. Cửa sổ này tự đóng sau 5 giây...");
+        if CONSOLE.load(Ordering::Relaxed) {
+            sleep(Duration::from_secs(5));
+        }
         std::process::exit(1);
     }
 
@@ -1415,17 +1413,48 @@ DATA: {}",
         }
     }
 
-    fn agy_path(cfg: &Config) -> std::path::PathBuf {
+    fn find_in_path(stem: &str) -> Option<std::path::PathBuf> {
+        let path_var = std::env::var_os("PATH")?;
+        let has_ext = std::path::Path::new(stem).extension().is_some();
+        for dir in std::env::split_paths(&path_var) {
+            if has_ext {
+                let c = dir.join(stem);
+                if c.is_file() {
+                    return Some(c);
+                }
+            } else {
+                for ext in ["exe", "cmd", "bat"] {
+                    let c = dir.join(format!("{stem}.{ext}"));
+                    if c.is_file() {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Tìm file thực thi của Antigravity CLI (agy). Trả về None nếu chưa cài.
+    fn agy_path(cfg: &Config) -> Option<std::path::PathBuf> {
         if let Some(p) = &cfg.agy {
-            return p.into();
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+            if !p.contains('\\') && !p.contains('/') {
+                if let Some(found) = find_in_path(p) {
+                    return Some(found);
+                }
+            }
+            return None;
         }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let p = std::path::Path::new(&local).join("agy").join("bin").join("agy.exe");
-            if p.exists() {
-                return p;
+            if p.is_file() {
+                return Some(p);
             }
         }
-        "agy".into()
+        find_in_path("agy")
     }
 
     const AI_SCHEMA: &str = r#"{"type":"object","properties":{"add_apps":{"type":"array","items":{"type":"string"},"maxItems":3},"trim_above":{"type":["integer","null"]},"eco":{"type":["boolean","null"]},"reason":{"type":"string"}},"required":["add_apps","trim_above","eco","reason"]}"#;
@@ -1540,45 +1569,84 @@ DATA: {}",
     /// Kiểm tra lại và áp dụng quyết định của AI cho phiên đang chạy. Trả về true nếu cần
     /// áp dụng lại chế độ cho mọi app (đổi eco).
     fn apply_ai(cfg: &mut Config, d: AiDecision) -> bool {
-        println!("[{}] [AI] {}", now(), if d.reason.is_empty() { "(không có lý do)" } else { &d.reason });
+        shared::log(format!(
+            "[{}] [AI] {}",
+            now(),
+            if d.reason.is_empty() {
+                "(không có lý do)"
+            } else {
+                &d.reason
+            }
+        ));
         let mut changed_any = false;
         for app in d.add_apps.into_iter().take(3) {
             // Lớp kiểm tra cuối: phải là ứng viên đã gửi và vẫn qua bộ lọc an toàn.
             if !d.candidates.contains(&app) || !ai_candidate_ok(&app, cfg) {
-                println!("[{}] [AI] Từ chối {}: không nằm trong danh sách được phép.", now(), clean(&app, 60));
+                shared::log(format!(
+                    "[{}] [AI] Từ chối {}: không nằm trong danh sách được phép.",
+                    now(),
+                    clean(&app, 60)
+                ));
                 continue;
             }
             if cfg.ai_added.len() >= AI_MAX_APPS {
-                println!("[{}] [AI] Bỏ qua {}: AI đã thêm đủ {} app trong phiên này.", now(), app, AI_MAX_APPS);
+                shared::log(format!(
+                    "[{}] [AI] Bỏ qua {}: AI đã thêm đủ {} app trong phiên này.",
+                    now(),
+                    app,
+                    AI_MAX_APPS
+                ));
                 continue;
             }
             if !cfg.apps.contains(&app) {
                 cfg.game_apps.retain(|a| a != &app);
                 cfg.ai_added.push(app.clone());
                 cfg.apps.push(app.clone());
-                println!("[{}] [AI] Thêm {} vào danh sách siết khi chạy nền.", now(), app);
+                shared::log(format!(
+                    "[{}] [AI] Thêm {} vào danh sách siết khi chạy nền.",
+                    now(),
+                    app
+                ));
                 changed_any = true;
             }
         }
         if let Some(t) = d.trim_above {
             let t = t.clamp(60, 95);
             if t != cfg.trim_above {
-                println!("[{}] [AI] Ngưỡng trim: {}% -> {}%", now(), cfg.trim_above, t);
+                shared::log(format!(
+                    "[{}] [AI] Ngưỡng trim: {}% -> {}%",
+                    now(),
+                    cfg.trim_above,
+                    t
+                ));
                 cfg.trim_above = t;
                 changed_any = true;
             }
         }
         let mut reapply = false;
         if let Some(e) = d.eco {
-            if e != cfg.eco {
-                println!("[{}] [AI] Efficiency mode: {} -> {}", now(), onoff(cfg.eco), onoff(e));
+            // Người dùng đã tắt Efficiency mode trong cài đặt thì AI không được bật lại.
+            if e && !crate::shared::toggles().eco {
+                if !cfg.eco {
+                    shared::log(format!(
+                        "[{}] [AI] Bỏ qua bật Efficiency mode: bạn đã tắt trong cài đặt.",
+                        now()
+                    ));
+                }
+            } else if e != cfg.eco {
+                shared::log(format!(
+                    "[{}] [AI] Efficiency mode: {} -> {}",
+                    now(),
+                    onoff(cfg.eco),
+                    onoff(e)
+                ));
                 cfg.eco = e;
                 reapply = true;
                 changed_any = true;
             }
         }
         if !changed_any {
-            println!("[{}] [AI] Giữ nguyên cấu hình.", now());
+            shared::log(format!("[{}] [AI] Giữ nguyên cấu hình.", now()));
         }
         reapply
     }
@@ -1634,105 +1702,332 @@ DATA: {}",
         if b { "bật" } else { "tắt" }
     }
 
-    pub fn run() {
-        unsafe {
-            SetConsoleOutputCP(65001); // UTF-8 để hiện tiếng Việt
-        }
-        let mut cfg = parse_args();
-        if cfg.once {
-            // Chạy một lần rồi thoát: không còn ai trả app về bình thường khi bạn mở lên dùng,
-            // nên không bật Efficiency mode (tránh làm Zalo/Discord chậm lúc đang dùng).
-            cfg.eco = false;
-        }
+    const AI_MISSING_MSG: &str = "Chưa cài Antigravity CLI (agy) nên AI đang tắt";
 
-        if cfg.restore {
-            if restore_all(&cfg) {
-                println!("Đã trả các app về chế độ bình thường.");
-            }
-            return;
-        }
-
-        if cfg.hidden && !cfg.hidden_child {
-            // Đã có bản đang chạy: hỏi tắt nó thay vì báo "đã chạy ẩn" mà thật ra không chạy gì.
-            match single_instance() {
-                Some(h) => unsafe {
-                    CloseHandle(h);
-                },
-                None => handle_already_running(),
-            }
-            match relaunch_hidden() {
-                Ok(()) => {
-                    println!("RamGuard đã chạy ẩn. Mở lại ramguard.exe để tắt.");
-                    sleep(Duration::from_secs(2));
-                    std::process::exit(0);
+    #[allow(clippy::too_many_arguments)]
+    fn build_snapshot(
+        cfg: &Config,
+        procs: &[(u32, String)],
+        fg_name: Option<&str>,
+        audio: Option<&HashSet<u32>>,
+        gaming_name: Option<&str>,
+        states: &HashMap<String, AppState>,
+        tray_states: &HashMap<String, AppState>,
+        tray_working: &HashMap<String, Vec<u32>>,
+        paused: bool,
+        freed_mb: u64,
+        trims: u64,
+        ai_status: &str,
+    ) -> Snapshot {
+        let (ram_load, ram_used_mb, ram_total_mb) = memory_stats();
+        let mut groups: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (pid, name) in procs {
+            let app = cfg.apps.iter().find(|a| *a == name).or_else(|| {
+                if gaming_name.is_some() {
+                    cfg.game_apps.iter().find(|a| *a == name)
+                } else {
+                    None
                 }
-                Err(e) => {
-                    eprintln!("Không chạy ẩn được ({e}), tiếp tục chạy bình thường trong cửa sổ này.");
-                    cfg.hidden = false;
-                }
+            });
+            if let Some(app) = app {
+                groups.entry(app.as_str()).or_default().push(*pid);
             }
         }
 
-        // Hai bản chạy song song sẽ giành nhau chỉnh app, bản nào thoát trước sẽ
-        // trả app về bình thường trong khi bản kia vẫn đang chạy.
-        let Some(instance) = single_instance() else {
-            handle_already_running();
-        };
-
-        let stop_event = if cfg.once { None } else { create_stop_event() };
-        // Cả khi có console: RamGuard dùng user32 nên Windows không gửi sự kiện đăng xuất /
-        // tắt máy qua SetConsoleCtrlHandler; cửa sổ ẩn này nhận thay.
-        if !cfg.once {
-            start_shutdown_listener();
+        let mut rows: Vec<AppRow> = Vec::new();
+        for (app, pids) in &groups {
+            let kind = if cfg.ai_added.iter().any(|a| a == *app) {
+                "AI (đề xuất)"
+            } else if cfg.apps.iter().any(|a| a == *app) {
+                "Chat"
+            } else {
+                "Launcher"
+            };
+            let st = states.get(*app);
+            let has_audio = match audio {
+                Some(a) => pids.iter().any(|p| a.contains(p)),
+                None => true,
+            };
+            let in_call = has_audio || st.is_some_and(|s| s.audio_hold > 0);
+            let status = if paused {
+                "Tạm dừng"
+            } else if fg_name == Some(*app) {
+                "Đang dùng"
+            } else if in_call {
+                "Đang gọi voice"
+            } else if st.is_some_and(|s| s.background == Some(true)) {
+                "Chạy nền - đã giảm"
+            } else {
+                "Đang mở"
+            };
+            let ws: u64 = pids.iter().map(|&pid| query_working_set(pid)).sum();
+            rows.push(AppRow {
+                name: (*app).to_string(),
+                kind: kind.to_string(),
+                status: status.to_string(),
+                ram_mb: mb(ws),
+                procs: pids.len(),
+            });
         }
-        let console_mode = if cfg.hidden_child {
-            None
-        } else {
-            unsafe {
-                SetConsoleCtrlHandler(Some(on_ctrl), 1);
+
+        for app in &cfg.tray_apps {
+            let pids: Vec<u32> = if let Some(w) = tray_working.get(app) {
+                w.clone()
+            } else if paused {
+                procs
+                    .iter()
+                    .filter(|(_, n)| n == app)
+                    .map(|(pid, _)| *pid)
+                    .collect()
+            } else {
+                continue;
+            };
+            if pids.is_empty() {
+                continue;
             }
-            disable_quick_edit()
-        };
+            let st = tray_states.get(app);
+            let has_audio = match audio {
+                Some(a) => pids.iter().any(|p| a.contains(p)),
+                None => true,
+            };
+            let in_call = has_audio || st.is_some_and(|s| s.audio_hold > 0);
+            let status = if paused {
+                "Tạm dừng"
+            } else if fg_name == Some(app.as_str()) {
+                "Đang dùng"
+            } else if in_call {
+                "Đang gọi voice"
+            } else if st.is_some_and(|s| s.background == Some(true)) {
+                "Thu xuống khay - đã giảm"
+            } else {
+                "Đang mở"
+            };
+            let ws: u64 = pids.iter().map(|&pid| query_working_set(pid)).sum();
+            rows.push(AppRow {
+                name: app.clone(),
+                kind: "AI".to_string(),
+                status: status.to_string(),
+                ram_mb: mb(ws),
+                procs: pids.len(),
+            });
+        }
+
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+
+        Snapshot {
+            ram_load,
+            ram_used_mb,
+            ram_total_mb,
+            rows,
+            gaming: gaming_name.map(|s| s.to_string()),
+            freed_mb,
+            trims,
+            ai_status: ai_status.to_string(),
+            uptime_secs: uptime_secs(),
+        }
+    }
+
+    fn run_once(cfg: Config, instance: HANDLE) {
         if cfg.audio {
             start_audio_worker();
         }
-        // 2. --once: chưa đọc được trạng thái âm thanh thì không làm gì (tránh hạ nhầm app đang gọi).
-        if cfg.once && cfg.audio && wait_audio(Duration::from_secs(3)).is_none() {
-            println!("Chưa đọc được trạng thái âm thanh (dịch vụ âm thanh Windows đang bận). Không thay đổi gì, hãy thử lại.");
-            restore_console_mode(console_mode);
-            return;
-        }
-        if !cfg.once {
-            raise_own_priority();
+        // --once: chưa đọc được trạng thái âm thanh thì không làm gì (tránh hạ nhầm app đang gọi).
+        let audio = if cfg.audio {
+            match wait_audio(Duration::from_secs(3)) {
+                Some(a) => a,
+                None => {
+                    shared::log("Chưa đọc được trạng thái âm thanh (dịch vụ âm thanh Windows đang bận). Không thay đổi gì, hãy thử lại.");
+                    restore_saved_console_mode();
+                    unsafe {
+                        CloseHandle(instance);
+                    }
+                    DONE.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        } else {
+            HashSet::new()
+        };
+
+        shared::log(format!(
+            "RamGuard - chế độ chạy một lần. Áp dụng cho: {}",
+            cfg.apps.join(", ")
+        ));
+        if !cfg.tray_apps.is_empty() {
+            shared::log(format!(
+                "AI app thu xuống khay ({}): giảm RAM khi bấm X, không làm chậm.",
+                cfg.tray_apps.join(", ")
+            ));
         }
 
-        if cfg.once {
-            println!(
-                "RamGuard - chế độ chạy một lần. Áp dụng cho: {}",
-                cfg.apps.join(", ")
-            );
-            if !cfg.tray_apps.is_empty() {
-                println!(
-                    "AI app thu xuống khay ({}): giảm RAM khi bấm X, không làm chậm.",
-                    cfg.tray_apps.join(", ")
-                );
+        let Some(procs) = list_processes() else {
+            shared::log("Không đọc được danh sách tiến trình (máy đang quá tải). Hãy thử lại sau.");
+            restore_saved_console_mode();
+            unsafe {
+                CloseHandle(instance);
             }
-            println!();
-        } else {
-            let cap_note = if cfg.cap_mb > 0 {
-                format!(" (hoặc khi app nền vượt {} MB)", cfg.cap_mb)
+            DONE.store(true, Ordering::SeqCst);
+            return;
+        };
+
+        let fg = foreground_pid();
+        let fg_name = procs
+            .iter()
+            .find(|(pid, _)| *pid == fg)
+            .map(|(_, n)| n.clone());
+
+        let mut groups: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (pid, name) in &procs {
+            if let Some(app) = cfg.apps.iter().find(|a| *a == name) {
+                groups.entry(app.as_str()).or_default().push(*pid);
+            }
+        }
+
+        for (app, pids) in &groups {
+            let in_call = pids.iter().any(|p| audio.contains(p));
+            let is_fg = fg_name.as_deref() == Some(*app);
+            let is_bg = !is_fg && !in_call;
+
+            let handles: Vec<Proc> = pids.iter().filter_map(|&pid| open(pid)).collect();
+            let before: u64 = handles.iter().map(working_set).sum();
+            for h in &handles {
+                set_mode(h, is_bg, false, false);
+            }
+            if is_bg && cfg.trim {
+                for h in &handles {
+                    trim(h);
+                }
+                let after: u64 = handles.iter().map(working_set).sum();
+                shared::log(format!(
+                    "[{}] {:<18} chạy nền -> trim: {} MB -> {} MB",
+                    now(),
+                    app,
+                    mb(before),
+                    mb(after)
+                ));
             } else {
-                String::new()
-            };
-            println!("RamGuard đang chạy. Theo dõi: {}", cfg.apps.join(", "));
-            if !cfg.tray_apps.is_empty() {
-                println!(
-                    "AI app thu xuống khay ({}): giảm RAM khi bấm X, không làm chậm.",
-                    cfg.tray_apps.join(", ")
-                );
+                shared::log(format!(
+                    "[{}] {:<18} {} ({} MB)",
+                    now(),
+                    app,
+                    if is_bg {
+                        "chạy nền -> hạ ưu tiên"
+                    } else if in_call {
+                        "đang gọi voice/phát âm thanh -> giữ bình thường"
+                    } else {
+                        "đang dùng -> chế độ bình thường"
+                    },
+                    mb(before)
+                ));
             }
-            println!(
-            "Kiểm tra mỗi {}s | Trim: {} | Efficiency mode: {} | Nhận biết gọi voice: {}\nNhấn Ctrl+C để thoát{}.\n",
+        }
+
+        let mut tray_ctx = TrayCtx::default();
+        let mut tray_groups: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (pid, name) in &procs {
+            if let Some(app) = cfg.tray_apps.iter().find(|a| *a == name) {
+                tray_groups.entry(app.as_str()).or_default().push(*pid);
+            }
+        }
+        let vis_pids = if tray_groups.is_empty() {
+            HashSet::new()
+        } else {
+            visible_window_pids()
+        };
+        let mut tray_acted = false;
+        for (app, all_pids) in &tray_groups {
+            let has_win = all_pids.iter().any(|p| vis_pids.contains(p));
+            let working = tray_working_pids(&mut tray_ctx, app, all_pids, &vis_pids, fg);
+            if working.is_empty() {
+                continue;
+            }
+            let in_call = working.iter().any(|p| audio.contains(p));
+            let is_fg = fg_name.as_deref() == Some(*app);
+            if has_win || is_fg || in_call {
+                continue;
+            }
+            let handles: Vec<Proc> = working.iter().filter_map(|&pid| open(pid)).collect();
+            let before: u64 = handles.iter().map(working_set).sum();
+            for h in &handles {
+                set_memory_priority(h, true);
+            }
+            if cfg.trim {
+                for h in &handles {
+                    trim(h);
+                }
+                let after: u64 = handles.iter().map(working_set).sum();
+                shared::log(format!(
+                    "[{}] {:<18} đã đóng xuống khay -> giảm RAM: {} MB -> {} MB",
+                    now(),
+                    app,
+                    mb(before),
+                    mb(after)
+                ));
+            } else {
+                shared::log(format!(
+                    "[{}] {:<18} đã đóng xuống khay -> hạ ưu tiên bộ nhớ ({} MB)",
+                    now(),
+                    app,
+                    mb(before)
+                ));
+            }
+            tray_acted = true;
+        }
+
+        if groups.is_empty() && !tray_acted {
+            shared::log("Không thấy Zalo/Discord đang chạy nền hay AI app đóng xuống khay.");
+        } else {
+            shared::log("Xong. Các app đã xử lý được ưu tiên bộ nhớ thấp cho tới khi bạn mở lại.");
+        }
+        shared::log("Cửa sổ tự đóng sau 5 giây...");
+        unsafe {
+            CloseHandle(instance); // xong việc: cho phép mở bản theo dõi ngay
+        }
+        restore_saved_console_mode();
+        DONE.store(true, Ordering::SeqCst);
+        if CONSOLE.load(Ordering::Relaxed) {
+            sleep(Duration::from_secs(5));
+        }
+    }
+
+    /// `base_toggles`: cài đặt giao diện tại lúc dựng `cfg`; khi cài đặt đổi, chỉ áp dụng các mục
+    /// khác với lần áp dụng trước (để không ghi đè quyết định AI hay tham số dòng lệnh không liên quan).
+    fn monitor(mut cfg: Config, base_toggles: shared::Toggles) {
+        let orig_tray_apps: Vec<String> = if cfg.tray_apps.is_empty() {
+            default_tray_apps_for(&cfg)
+        } else {
+            cfg.tray_apps.clone()
+        };
+
+        if cfg.audio {
+            start_audio_worker();
+        }
+
+        // AI: chỉ khởi chạy nếu có cài Antigravity CLI (agy).
+        let mut ai = None;
+        let mut ai_status = if !cfg.ai {
+            "Tắt".to_string()
+        } else if let Some(p) = agy_path(&cfg) {
+            ai = Some(start_ai_worker(p, cfg.ai_model.clone()));
+            "Chờ lượt hỏi tiếp theo".to_string()
+        } else {
+            AI_MISSING_MSG.to_string()
+        };
+
+        let cap_note = if cfg.cap_mb > 0 {
+            format!(" (hoặc khi app nền vượt {} MB)", cfg.cap_mb)
+        } else {
+            String::new()
+        };
+        shared::log(format!("RamGuard đang chạy. Theo dõi: {}", cfg.apps.join(", ")));
+        if !cfg.tray_apps.is_empty() {
+            shared::log(format!(
+                "AI app thu xuống khay ({}): giảm RAM khi bấm X, không làm chậm.",
+                cfg.tray_apps.join(", ")
+            ));
+        }
+        shared::log(format!(
+            "Kiểm tra mỗi {}s | Trim: {} | Efficiency mode: {} | Nhận biết gọi voice: {}",
             cfg.interval,
             if !cfg.trim {
                 "tắt".to_string()
@@ -1749,59 +2044,171 @@ DATA: {}",
             },
             if cfg.eco { "bật khi chạy nền" } else { "tắt" },
             if cfg.audio { "bật" } else { "tắt" },
-            if cfg.full_restore { " và khôi phục" } else { "" }
-        );
-            if cfg.game_mode {
-                println!(
-                    "Chế độ chơi game: bật cho {} (game và anti-cheat không bị chạm tới).\n",
-                    cfg.games.join(", ")
-                );
-            }
-            if cfg.ai {
-                println!(
+        ));
+        if CONSOLE.load(Ordering::Relaxed) {
+            shared::log(format!(
+                "Nhấn Ctrl+C để thoát{}.",
+                if cfg.full_restore { " và khôi phục" } else { "" }
+            ));
+        }
+        if cfg.game_mode {
+            shared::log(format!(
+                "Chế độ chơi game: bật cho {} (game và anti-cheat không bị chạm tới).",
+                cfg.games.join(", ")
+            ));
+        }
+        if cfg.ai {
+            if ai.is_some() {
+                shared::log(format!(
                     "AI tự quản lý: bật (Antigravity, model {}, mỗi {} phút và khi vào game).\n\
-                     Mỗi lần hỏi, chỉ gửi: tên app nền + MB RAM, % RAM máy, game đang chạy.\n",
+                     Mỗi lần hỏi, chỉ gửi: tên app nền + MB RAM, % RAM máy, game đang chạy.",
                     cfg.ai_model,
                     cfg.ai_every / 60
-                );
+                ));
+            } else {
+                shared::log(format!("[AI] {AI_MISSING_MSG}."));
             }
         }
 
         // Mở exe = tự động chạy luôn lượt "1 lần" (thay cho RamGuard-1-lan.bat), rồi theo dõi tiếp.
         // Đường dẫn exe đã học của các tray app (phân biệt Claude desktop với CLI cùng tên).
         let mut tray_ctx = TrayCtx::default();
-        let (mut states, mut tray_states): (HashMap<String, AppState>, HashMap<String, AppState>) =
-            if cfg.once {
-                (HashMap::new(), HashMap::new())
-            } else {
-                let s = startup_once(&cfg, &mut tray_ctx);
-                trim_self();
-                s
-            };
+        let (mut states, mut tray_states, mut freed_mb, mut trims) =
+            startup_once(&cfg, &mut tray_ctx);
+        trim_self();
         let mut last_self_trim = Instant::now();
+        let mut last_snap: Option<Instant> = None;
         let mut gaming = false;
+        // cfg được dựng ở thế hệ cài đặt 0: bắt đầu từ 0 để thay đổi người dùng làm trong lúc
+        // startup_once (có thể mất vài giây) vẫn được áp dụng ở lượt đầu. Việc áp dụng chỉ đổi
+        // những mục khác với `last_toggles`, nên lượt đầu không có gì thay đổi thì vô hại.
+        let mut seen_toggles_gen = 0;
+        let mut last_toggles = base_toggles;
+        let mut was_paused = false;
 
-        // AI: chạy trên luồng riêng; lần hỏi đầu sau 20 giây để máy ổn định.
-        let ai = (cfg.ai && !cfg.once).then(|| start_ai_worker(agy_path(&cfg), cfg.ai_model.clone()));
+        // AI: lần hỏi đầu sau 20 giây để máy ổn định.
         let mut ai_next = Instant::now() + Duration::from_secs(20);
         let mut ai_busy = false;
 
-        loop {
+        while !STOP.load(Ordering::SeqCst) {
+            // 1. Kiểm tra cài đặt mới từ giao diện.
+            let gen = TOGGLES_GEN.load(Ordering::SeqCst);
+            if gen != seen_toggles_gen {
+                seen_toggles_gen = gen;
+                let t = shared::toggles();
+                // Chỉ áp dụng những mục người dùng vừa đổi so với lần áp dụng trước, để không ghi đè
+                // ngưỡng trim / Efficiency mode do AI chọn (hay tham số dòng lệnh) khi bấm ô khác.
+                let old = std::mem::replace(&mut last_toggles, t.clone());
+                let mut applied = false;
+                if t.trim != old.trim {
+                    cfg.trim = t.trim;
+                    applied = true;
+                }
+                if t.eco != old.eco {
+                    cfg.eco = t.eco;
+                    applied = true;
+                }
+                if t.audio != old.audio {
+                    if t.audio && !cfg.audio {
+                        start_audio_worker();
+                    }
+                    cfg.audio = t.audio;
+                    applied = true;
+                }
+                if t.game_mode != old.game_mode {
+                    let was_gaming = gaming;
+                    cfg.game_mode = t.game_mode && !cfg.games.is_empty();
+                    if !cfg.game_mode && was_gaming {
+                        gaming = false;
+                        restore_names(&cfg.game_apps);
+                    }
+                    applied = true;
+                }
+                if t.tray != old.tray {
+                    let tray_was_on = !cfg.tray_apps.is_empty();
+                    if t.tray {
+                        if !tray_was_on {
+                            cfg.tray_apps = orig_tray_apps
+                                .iter()
+                                .filter(|a| !cfg.apps.contains(a) && !is_protected(a, &cfg.games))
+                                .cloned()
+                                .collect();
+                        }
+                    } else if tray_was_on {
+                        // Tắt tùy chọn khay: trả các AI app về bình thường và quên trạng thái.
+                        restore_memory_priority_names(&cfg.tray_apps);
+                        cfg.tray_apps.clear();
+                        tray_states.clear();
+                    }
+                    applied = true;
+                }
+                if t.ai != old.ai {
+                    cfg.ai = t.ai;
+                    if cfg.ai {
+                        if ai.is_none() {
+                            if let Some(p) = agy_path(&cfg) {
+                                ai = Some(start_ai_worker(p, cfg.ai_model.clone()));
+                                ai_next = Instant::now() + Duration::from_secs(20);
+                                ai_status = "Chờ lượt hỏi tiếp theo".into();
+                            } else {
+                                ai_status = AI_MISSING_MSG.into();
+                            }
+                        } else if !ai_busy && (ai_status == "Tắt" || ai_status == AI_MISSING_MSG) {
+                            ai_status = "Chờ lượt hỏi tiếp theo".into();
+                            ai_next = Instant::now() + Duration::from_secs(20);
+                        }
+                    } else {
+                        ai_status = "Tắt".into();
+                    }
+                    applied = true;
+                }
+                if t.cap_mb != old.cap_mb {
+                    cfg.cap_mb = t.cap_mb;
+                    applied = true;
+                }
+                if t.trim_above != old.trim_above {
+                    cfg.trim_above = t.trim_above;
+                    applied = true;
+                }
+                if applied {
+                    // Áp dụng lại chế độ cho app trong danh sách chính. KHÔNG xóa tray_states:
+                    // AI app đang bị hạ ưu tiên bộ nhớ vẫn được nhớ để trả về bình thường khi mở lại.
+                    for st in states.values_mut() {
+                        st.background = None;
+                    }
+                    shared::log(format!("[{}] Đã áp dụng cài đặt mới.", now()));
+                }
+            }
+
+            // 2. Tạm dừng / tiếp tục theo dõi.
+            let is_paused = PAUSED.load(Ordering::SeqCst);
+            let pause_changed = is_paused != was_paused;
+            if pause_changed {
+                was_paused = is_paused;
+                if is_paused {
+                    restore_all(&cfg);
+                    states.clear();
+                    tray_states.clear();
+                    gaming = false;
+                    shared::log(format!("[{}] Tạm dừng: đã trả mọi app về bình thường.", now()));
+                } else {
+                    states.clear();
+                    tray_states.clear();
+                    shared::log(format!("[{}] Tiếp tục theo dõi.", now()));
+                }
+            }
+
             // Đọc âm thanh TRƯỚC khi lấy danh sách tiến trình: khoảng thời gian từ lúc lấy PID tới
             // lúc mở PID được giữ ngắn nhất, tránh PID vừa thoát bị tiến trình khác dùng lại.
             // None = không rõ: app nào cũng được coi như đang gọi (giữ bình thường).
             let audio = if cfg.audio {
-                if cfg.once { wait_audio(Duration::from_secs(3)) } else { audio_snapshot() }
+                audio_snapshot()
             } else {
                 Some(HashSet::new())
             };
             let Some(procs) = list_processes() else {
                 // Đọc danh sách tiến trình lỗi (máy cạn bộ nhớ): bỏ qua lượt này, giữ nguyên mọi thứ.
-                if cfg.once {
-                    println!("Không đọc được danh sách tiến trình (máy đang quá tải). Hãy thử lại sau.");
-                    break;
-                }
-                if !wait_or_stop(cfg.interval) {
+                if !wait_tick(cfg.interval, seen_toggles_gen, is_paused) {
                     break;
                 }
                 continue;
@@ -1812,35 +2219,77 @@ DATA: {}",
                 .find(|(pid, _)| *pid == fg)
                 .map(|(_, n)| n.clone());
 
+            if is_paused {
+                if pause_changed || last_snap.map_or(true, |t| t.elapsed() >= Duration::from_millis(2500)) {
+                    let game = running_game(&cfg, &procs);
+                    let empty_working = HashMap::new();
+                    let snap = build_snapshot(
+                        &cfg,
+                        &procs,
+                        fg_name.as_deref(),
+                        audio.as_ref(),
+                        game,
+                        &states,
+                        &tray_states,
+                        &empty_working,
+                        true,
+                        freed_mb,
+                        trims,
+                        &ai_status,
+                    );
+                    shared::set_snapshot(snap);
+                    last_snap = Some(Instant::now());
+                }
+                if !wait_tick(cfg.interval, seen_toggles_gen, is_paused) {
+                    break;
+                }
+                continue;
+            }
+
             // Nhận quyết định AI (nếu có) và áp dụng trước khi xử lý lượt này.
             if let Some((_, rx)) = &ai {
                 if let Ok(res) = rx.try_recv() {
                     ai_busy = false;
-                    match res {
-                        Ok(d) => {
-                            if apply_ai(&mut cfg, d) {
-                                for st in states.values_mut() {
-                                    st.background = None;
+                    if cfg.ai {
+                        match res {
+                            Ok(d) => {
+                                let reason_short = if d.reason.is_empty() {
+                                    "giữ nguyên".to_string()
+                                } else {
+                                    d.reason.clone()
+                                };
+                                ai_status = format!("Lần cuối {}: {}", now(), reason_short);
+                                if apply_ai(&mut cfg, d) {
+                                    for st in states.values_mut() {
+                                        st.background = None;
+                                    }
                                 }
                             }
+                            Err(e) => {
+                                ai_status = format!("Lần cuối {}: lỗi ({})", now(), clean(&e, 80));
+                                shared::log(format!("[{}] [AI] Bỏ qua lần này: {}", now(), e));
+                            }
                         }
-                        Err(e) => println!("[{}] [AI] Bỏ qua lần này: {}", now(), e),
                     }
                 }
             }
 
             // Chế độ chơi game: chỉ dựa vào tên tiến trình, không mở game.
-            let game = if cfg.once { None } else { running_game(&cfg, &procs) };
+            let game = running_game(&cfg, &procs);
             if game.is_some() != gaming {
                 gaming = game.is_some();
                 if let Some(g) = game {
                     ai_next = Instant::now(); // vào game: hỏi AI ngay
-                    println!(
+                    shared::log(format!(
                         "[{}] Phát hiện game {} -> chế độ chơi game: trim app nền ngay, siết thêm {}",
                         now(),
                         g,
-                        if cfg.game_apps.is_empty() { "(không có)".into() } else { cfg.game_apps.join(", ") }
-                    );
+                        if cfg.game_apps.is_empty() {
+                            "(không có)".into()
+                        } else {
+                            cfg.game_apps.join(", ")
+                        }
+                    ));
                     // App đang chạy nền được trim lại ngay để nhường RAM cho game.
                     // (Bỏ qua app vừa trim trong 30 giây qua, ví dụ ở lượt "1 lần" lúc mở exe.)
                     for st in states.values_mut() {
@@ -1851,8 +2300,15 @@ DATA: {}",
                     }
                 } else {
                     restore_in(&procs, &cfg.game_apps);
-                    println!("[{}] Game đã tắt -> hết chế độ chơi game, trả {} về bình thường", now(),
-                        if cfg.game_apps.is_empty() { "(không có)".into() } else { cfg.game_apps.join(", ") });
+                    shared::log(format!(
+                        "[{}] Game đã tắt -> hết chế độ chơi game, trả {} về bình thường",
+                        now(),
+                        if cfg.game_apps.is_empty() {
+                            "(không có)".into()
+                        } else {
+                            cfg.game_apps.join(", ")
+                        }
+                    ));
                 }
                 // Áp dụng lại cho mọi app: vào game thì hạ thêm CPU, hết game thì trả CPU về.
                 for st in states.values_mut() {
@@ -1861,12 +2317,21 @@ DATA: {}",
             }
 
             // Đến hạn hỏi AI: gửi ảnh chụp tình trạng máy cho luồng AI (không chờ kết quả).
-            if let Some((tx, _)) = &ai {
-                if !ai_busy && Instant::now() >= ai_next {
-                    let req = build_ai_request(&cfg, &procs, fg_name.as_deref(), game);
-                    println!("[{}] [AI] Đang hỏi AI ({} app nền đáng chú ý)...", now(), req.candidates.len());
-                    ai_busy = tx.send(req).is_ok();
-                    ai_next = Instant::now() + Duration::from_secs(cfg.ai_every);
+            if cfg.ai {
+                if let Some((tx, _)) = &ai {
+                    if !ai_busy && Instant::now() >= ai_next {
+                        let req = build_ai_request(&cfg, &procs, fg_name.as_deref(), game);
+                        shared::log(format!(
+                            "[{}] [AI] Đang hỏi AI ({} app nền đáng chú ý)...",
+                            now(),
+                            req.candidates.len()
+                        ));
+                        ai_busy = tx.send(req).is_ok();
+                        if ai_busy {
+                            ai_status = "Đang hỏi AI...".into();
+                        }
+                        ai_next = Instant::now() + Duration::from_secs(cfg.ai_every);
+                    }
                 }
             }
 
@@ -1885,11 +2350,9 @@ DATA: {}",
                 }
             }
             states.retain(|k, _| groups.contains_key(k.as_str()));
-            // Chế độ --once luôn trim (người dùng chủ động yêu cầu); chế độ theo dõi chỉ trim
-            // khi máy thật sự thiếu RAM, vì trim lúc dư RAM chỉ làm app giật khi mở lên.
-            // Đang chơi game: luôn trim app nền (bỏ qua ngưỡng) để game có thêm RAM.
-            let low_ram =
-                cfg.once || gaming || cfg.trim_above == 0 || memory_load() >= cfg.trim_above;
+            // Chế độ theo dõi chỉ trim khi máy thật sự thiếu RAM, vì trim lúc dư RAM chỉ làm
+            // app giật khi mở lên. Đang chơi game: luôn trim app nền (bỏ qua ngưỡng).
+            let low_ram = gaming || cfg.trim_above == 0 || memory_load() >= cfg.trim_above;
 
             for (app, pids) in &groups {
                 let st = states.entry(app.to_string()).or_default();
@@ -1927,8 +2390,7 @@ DATA: {}",
                 // Giới hạn RAM mỗi app: ngay cả khi RAM máy chưa tới --trim-above, nếu một app nền
                 // phình quá --cap-mb thì vẫn trim (kiểm tra tối đa 15s/lần, cách lần trim trước >= 60s).
                 let mut over_cap = false;
-                if !cfg.once
-                    && is_bg
+                if is_bg
                     && cfg.trim
                     && cfg.cap_mb > 0
                     && !trim_now
@@ -1966,27 +2428,31 @@ DATA: {}",
                     }
                     st.last_trim = Some(Instant::now());
                     let after: u64 = handles.iter().map(working_set).sum();
-                    st.after_trim_mb = mb(after);
+                    let b_mb = mb(before);
+                    let a_mb = mb(after);
+                    st.after_trim_mb = a_mb;
+                    freed_mb += b_mb.saturating_sub(a_mb);
+                    trims += 1;
                     if over_cap {
-                        println!(
+                        shared::log(format!(
                             "[{}] {:<18} vượt {} MB -> trim: {} MB -> {} MB",
                             now(),
                             app,
                             cfg.cap_mb,
-                            mb(before),
-                            mb(after)
-                        );
+                            b_mb,
+                            a_mb
+                        ));
                     } else {
-                        println!(
+                        shared::log(format!(
                             "[{}] {:<18} chạy nền -> trim: {} MB -> {} MB",
                             now(),
                             app,
-                            mb(before),
-                            mb(after)
-                        );
+                            b_mb,
+                            a_mb
+                        ));
                     }
                 } else if changed {
-                    println!(
+                    shared::log(format!(
                         "[{}] {:<18} {} ({} MB)",
                         now(),
                         app,
@@ -1998,7 +2464,7 @@ DATA: {}",
                             "đang dùng -> chế độ bình thường"
                         },
                         mb(before)
-                    );
+                    ));
                 }
 
                 st.background = Some(is_bg);
@@ -2024,7 +2490,7 @@ DATA: {}",
             } else {
                 visible_window_pids()
             };
-            let mut tray_acted = false;
+            let mut tray_working_map: HashMap<String, Vec<u32>> = HashMap::new();
 
             for (app, all_pids) in &tray_groups {
                 // Chỉ xử lý phần desktop của app (đường dẫn exe đã học); tiến trình khác tên/đường dẫn bỏ qua.
@@ -2033,6 +2499,7 @@ DATA: {}",
                 if working.is_empty() {
                     continue; // chưa xác định được phần desktop: không làm gì (an toàn)
                 }
+                tray_working_map.insert((*app).to_string(), working.clone());
                 let pids = &working;
                 let st = tray_states.entry(app.to_string()).or_default();
                 let has_audio = match &audio {
@@ -2047,39 +2514,6 @@ DATA: {}",
                 let in_call = has_audio || st.audio_hold > 0;
                 let is_fg = fg_name.as_deref() == Some(*app);
                 let looks_closed = !has_win && !is_fg && !in_call;
-
-                if cfg.once {
-                    if !looks_closed {
-                        continue;
-                    }
-                    let handles: Vec<Proc> = pids.iter().filter_map(|&pid| open(pid)).collect();
-                    let before: u64 = handles.iter().map(working_set).sum();
-                    for h in &handles {
-                        set_memory_priority(h, true);
-                    }
-                    if cfg.trim {
-                        for h in &handles {
-                            trim(h);
-                        }
-                        let after: u64 = handles.iter().map(working_set).sum();
-                        println!(
-                            "[{}] {:<18} đã đóng xuống khay -> giảm RAM: {} MB -> {} MB",
-                            now(),
-                            app,
-                            mb(before),
-                            mb(after)
-                        );
-                    } else {
-                        println!(
-                            "[{}] {:<18} đã đóng xuống khay -> hạ ưu tiên bộ nhớ ({} MB)",
-                            now(),
-                            app,
-                            mb(before)
-                        );
-                    }
-                    tray_acted = true;
-                    continue;
-                }
 
                 if looks_closed {
                     st.closed_ticks = st.closed_ticks.saturating_add(1);
@@ -2107,21 +2541,25 @@ DATA: {}",
                             }
                             st.last_trim = Some(Instant::now());
                             let after: u64 = handles.iter().map(working_set).sum();
-                            st.after_trim_mb = mb(after);
-                            println!(
+                            let b_mb = mb(before);
+                            let a_mb = mb(after);
+                            st.after_trim_mb = a_mb;
+                            freed_mb += b_mb.saturating_sub(a_mb);
+                            trims += 1;
+                            shared::log(format!(
                                 "[{}] {:<18} đã đóng xuống khay -> giảm RAM: {} MB -> {} MB",
                                 now(),
                                 app,
-                                mb(before),
-                                mb(after)
-                            );
+                                b_mb,
+                                a_mb
+                            ));
                         } else {
-                            println!(
+                            shared::log(format!(
                                 "[{}] {:<18} đã đóng xuống khay -> hạ ưu tiên bộ nhớ ({} MB)",
                                 now(),
                                 app,
                                 mb(before)
-                            );
+                            ));
                         }
                         st.background = Some(true);
                         st.known_pids = pid_set;
@@ -2149,15 +2587,19 @@ DATA: {}",
                             }
                             st.last_trim = Some(Instant::now());
                             let after: u64 = handles.iter().map(working_set).sum();
-                            st.after_trim_mb = mb(after);
-                            println!(
+                            let b_mb = mb(before);
+                            let a_mb = mb(after);
+                            st.after_trim_mb = a_mb;
+                            freed_mb += b_mb.saturating_sub(a_mb);
+                            trims += 1;
+                            shared::log(format!(
                                 "[{}] {:<18} vượt {} MB -> trim: {} MB -> {} MB",
                                 now(),
                                 app,
                                 cfg.cap_mb,
-                                mb(before),
-                                mb(after)
-                            );
+                                b_mb,
+                                a_mb
+                            ));
                             st.known_pids = pid_set;
                         } else {
                             for &pid in pids {
@@ -2175,7 +2617,7 @@ DATA: {}",
                     for h in &handles {
                         set_memory_priority(h, false);
                     }
-                    println!("[{}] {:<18} mở lại -> bình thường", now(), app);
+                    shared::log(format!("[{}] {:<18} mở lại -> bình thường", now(), app));
                     st.background = Some(false);
                     // Giữ last_trim: nếu app đóng lại sớm (trong 60 giây) thì không trim lại.
                     st.known_pids = pid_set;
@@ -2184,20 +2626,23 @@ DATA: {}",
                 }
             }
 
-            if cfg.once {
-                if groups.is_empty() && !tray_acted {
-                    println!("Không thấy Zalo/Discord đang chạy nền hay AI app đóng xuống khay.");
-                } else {
-                    println!("\nXong. Các app đã xử lý được ưu tiên bộ nhớ thấp cho tới khi bạn mở lại.");
-                }
-                println!("Cửa sổ tự đóng sau 5 giây...");
-                unsafe {
-                    CloseHandle(instance); // xong việc: cho phép mở bản theo dõi ngay
-                }
-                restore_console_mode(console_mode);
-                DONE.store(true, Ordering::SeqCst);
-                sleep(Duration::from_secs(5));
-                break;
+            if last_snap.map_or(true, |t| t.elapsed() >= Duration::from_millis(2500)) {
+                let snap = build_snapshot(
+                    &cfg,
+                    &procs,
+                    fg_name.as_deref(),
+                    audio.as_ref(),
+                    game,
+                    &states,
+                    &tray_states,
+                    &tray_working_map,
+                    false,
+                    freed_mb,
+                    trims,
+                    &ai_status,
+                );
+                shared::set_snapshot(snap);
+                last_snap = Some(Instant::now());
             }
 
             if last_self_trim.elapsed() >= Duration::from_secs(60) {
@@ -2205,40 +2650,163 @@ DATA: {}",
                 last_self_trim = Instant::now();
             }
 
-            if !wait_or_stop(cfg.interval) {
+            if !wait_tick(cfg.interval, seen_toggles_gen, is_paused) {
                 break;
             }
         }
 
-        if !cfg.once {
-            if cfg.full_restore {
-                if restore_all(&cfg) {
-                    println!("\nĐã khôi phục các app về bình thường. Tạm biệt!");
-                }
-            } else {
-                leave_once_state(&cfg, &states);
-                if !cfg.ai_added.is_empty() {
-                    restore_names(&cfg.ai_added); // app do AI thêm: trả về bình thường hoàn toàn
-                }
-                if gaming {
-                    restore_names(&cfg.game_apps); // launcher nền chỉ bị siết khi chơi game
-                }
-                if !cfg.tray_apps.is_empty() {
-                    restore_memory_priority_names(&cfg.tray_apps);
-                }
-                println!("\nĐã tắt Efficiency mode. Zalo/Discord vẫn giữ ưu tiên bộ nhớ thấp (như chạy 1 lần). Tạm biệt!");
+        if cfg.full_restore {
+            if restore_all(&cfg) {
+                shared::log("Đã khôi phục các app về bình thường. Tạm biệt!");
             }
-        }
-        // Mọi đường thoát (kể cả --once dừng giữa chừng) đều tới đây: trả lại console và báo
-        // cho on_ctrl / cửa sổ ẩn biết đã xong, để nút X / Ctrl+C / tắt máy không phải chờ hết 4 giây.
-        restore_console_mode(console_mode);
-        // Không đóng stop_event: luồng Ctrl/tắt máy có thể đang SetEvent; Windows tự đóng khi thoát.
-        let _ = stop_event;
-        if !cfg.once {
-            unsafe {
-                CloseHandle(instance);
+        } else {
+            leave_once_state(&cfg, &states);
+            if !cfg.ai_added.is_empty() {
+                restore_names(&cfg.ai_added); // app do AI thêm: trả về bình thường hoàn toàn
             }
+            if gaming {
+                restore_names(&cfg.game_apps); // launcher nền chỉ bị siết khi chơi game
+            }
+            if !cfg.tray_apps.is_empty() {
+                restore_memory_priority_names(&cfg.tray_apps);
+            }
+            shared::log("Đã tắt Efficiency mode. Zalo/Discord vẫn giữ ưu tiên bộ nhớ thấp (như chạy 1 lần). Tạm biệt!");
         }
+        restore_saved_console_mode();
         DONE.store(true, Ordering::SeqCst);
+    }
+
+    pub fn run() {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        let gui_mode = raw_args
+            .iter()
+            .all(|a| matches!(a.as_str(), "--an" | "--an-child" | "--autostart"));
+
+        if gui_mode {
+            let start_hidden = raw_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--autostart" | "--an" | "--an-child"));
+
+            let mut cfg = default_config();
+            let t = shared::load_settings();
+            cfg.trim = t.trim;
+            cfg.eco = t.eco;
+            cfg.audio = t.audio;
+            cfg.game_mode = t.game_mode && !cfg.games.is_empty();
+            cfg.tray_apps = if t.tray {
+                default_tray_apps_for(&cfg)
+            } else {
+                Vec::new()
+            };
+            cfg.ai = t.ai;
+            cfg.cap_mb = t.cap_mb;
+            cfg.trim_above = t.trim_above;
+            cfg.full_restore = true;
+
+            run_gui_mode(cfg, t, start_hidden);
+        }
+
+        // Chế độ dòng lệnh (console): gắn vào console của tiến trình cha nếu có.
+        // Đầu ra đã được chuyển hướng (vd. `ramguard.exe --once > log.txt`, hay chạy từ công cụ
+        // khác) thì vẫn in được dù không có console để gắn vào.
+        unsafe {
+            use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+            let redirected = {
+                let h = GetStdHandle(STD_OUTPUT_HANDLE);
+                !h.is_null() && h != INVALID_HANDLE_VALUE
+            };
+            if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+                CONSOLE.store(true, Ordering::SeqCst);
+                SetConsoleOutputCP(65001); // UTF-8 để hiện tiếng Việt
+            } else if redirected {
+                CONSOLE.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // parse_args tự thoát với --help (và với tham số sai).
+        let mut cfg = parse_args();
+
+        // Không gắn được console và đầu ra không bị chuyển hướng (vd. mở từ shortcut có tham số):
+        // chạy theo dõi kiểu console sẽ vô hình và không thể thoát gọn, nên dùng giao diện khay
+        // với cấu hình từ tham số. (--once / --restore vẫn chạy rồi thoát như cũ.)
+        if !CONSOLE.load(Ordering::Relaxed) && !cfg.once && !cfg.restore {
+            // Khởi tạo cài đặt giao diện từ file đã lưu (để ô đánh dấu đúng và không ghi đè file
+            // bằng giá trị mặc định), nhưng KHÔNG áp lên cfg: tham số dòng lệnh được ưu tiên.
+            let t = shared::load_settings();
+            // Mục "Thoát RamGuard" trên khay hứa trả app về bình thường hoàn toàn.
+            cfg.full_restore = true;
+            run_gui_mode(cfg, t, false);
+        }
+
+        if cfg.once {
+            // Chạy một lần rồi thoát: không còn ai trả app về bình thường khi bạn mở lên dùng,
+            // nên không bật Efficiency mode (tránh làm Zalo/Discord chậm lúc đang dùng).
+            cfg.eco = false;
+        }
+
+        if cfg.restore {
+            if restore_all(&cfg) {
+                shared::log("Đã trả các app về chế độ bình thường.");
+            }
+            return;
+        }
+
+        // Hai bản chạy song song sẽ giành nhau chỉnh app, bản nào thoát trước sẽ
+        // trả app về bình thường trong khi bản kia vẫn đang chạy.
+        let Some(instance) = single_instance() else {
+            handle_already_running();
+        };
+
+        if CONSOLE.load(Ordering::Relaxed) {
+            unsafe {
+                SetConsoleCtrlHandler(Some(on_ctrl), 1);
+            }
+            *SAVED_CONSOLE_MODE.lock().unwrap_or_else(|e| e.into_inner()) = disable_quick_edit();
+        }
+
+        if cfg.once {
+            run_once(cfg, instance);
+            return;
+        }
+
+        let _stop_event = create_stop_event();
+        // Cả khi có console: RamGuard dùng user32 nên Windows không gửi sự kiện đăng xuất /
+        // tắt máy qua SetConsoleCtrlHandler; cửa sổ ẩn này nhận thay.
+        start_shutdown_listener();
+        raise_own_priority();
+
+        monitor(cfg, shared::toggles());
+
+        unsafe {
+            CloseHandle(instance);
+        }
+    }
+
+    /// Chạy giao diện khay + bảng theo dõi với `cfg` đã chuẩn bị sẵn (luồng nền chạy `monitor`).
+    /// `base_toggles`: cài đặt giao diện tại lúc dựng `cfg`. Không bao giờ trả về.
+    fn run_gui_mode(cfg: Config, base_toggles: shared::Toggles, start_hidden: bool) -> ! {
+        let Some(instance) = single_instance() else {
+            crate::ui::signal_existing();
+            std::process::exit(0);
+        };
+        let _stop_event = create_stop_event();
+        raise_own_priority();
+
+        if std::thread::Builder::new()
+            .name("monitor".into())
+            .spawn(move || monitor(cfg, base_toggles))
+            .is_err()
+        {
+            DONE.store(true, Ordering::SeqCst);
+        }
+
+        crate::ui::run_gui(start_hidden);
+
+        signal_stop();
+        wait_done_for(Duration::from_secs(8));
+        unsafe {
+            CloseHandle(instance);
+        }
+        std::process::exit(0);
     }
 }
